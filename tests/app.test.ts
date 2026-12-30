@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createApp } from "@app-builder/core";
+import { createApp, openToolName } from "@app-builder/core";
 import { createTestConnection, openNodePlatform } from "@app-builder/core/node";
 import { application } from "../src/app";
 import type { Entry, Note } from "../src/store";
@@ -53,7 +53,7 @@ test("a note saved twice is one note, and an assistant can find it", () => open(
 test("an assistant sees the notes and can add one, and never the screens' own tools", () => open(async ({ mcp }) => {
   const { tools } = await mcp("tools/list", {}) as unknown as { tools: { name: string; _meta?: { ui?: { visibility?: string[] } } }[] };
   const model = tools.filter((tool) => (tool._meta?.ui?.visibility ?? ["model"]).includes("model")).map((tool) => tool.name);
-  for (const name of ["list_notes", "list_sources", "read_source", "save_note", "save_source", "update_note", "import_notes", "show_notes", "open_learning"]) assert.ok(model.includes(name), name);
+  for (const name of ["list_notes", "list_sources", "read_source", "save_note", "save_source", "update_note", "import_notes", "show_notes", openToolName(learning.config)]) assert.ok(model.includes(name), name);
   for (const name of ["save_page", "delete_note", "delete_source", "update_source", "read_page_photo", "find_new_sources"]) assert.ok(!model.includes(name), name);
 }));
 
