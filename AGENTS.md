@@ -34,7 +34,7 @@ A private app for what one person learns: notes from books, podcasts, articles, 
 
 ## Changing it
 
-- `pnpm typecheck`, `pnpm test` and `pnpm build`. Tests make their own data folder. Use a temporary APP_DATA_DIR for anything you run by hand, and never the real one.
+- `pnpm typecheck`, `pnpm test` and `pnpm build`. Tests make their own data folder. `pnpm preview` runs it on an invented library. Use a temporary APP_DATA_DIR for anything else you run by hand, and never the real one.
 - Append a migration to change a table. Never edit one that has shipped. Build writes migrations/.
 - Tests, docs and commits use made-up notes and books. The person's own notes, covers and photos never go in this repository.
 - To change the app they use: commit, then `pnpm exec app-builder change`, which checks the commit in a copy and switches only when everything passes. Never run this folder against their data. See .agents/skills/build-personal-app/SKILL.md.

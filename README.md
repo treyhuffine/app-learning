@@ -8,12 +8,26 @@ A private place to keep what you learn from books, podcasts, articles, videos an
 - **Library** is what you're in the middle of and everything you've kept, by book, show or kind.
 - A source's own words are in a serif face with yellow behind them. Your words are plain. The two are stored apart, and nothing guesses which is which.
 
-It runs on your computer and opens inside Ri, on a phone too. Talk and reading photos use Ri, so they need Ri connected. Everything else works on its own.
+Learning is a personal app built with App Builder. It runs on your own computer with its own data, and opens inside Ri, on a phone too. Any assistant can use it over MCP: ask what you've noted about something and it finds the notes, or tell it something to keep.
+
+Talk and reading photos use Ri, so they need Ri connected. Everything else works on its own.
+
+## What it reaches
+
+Your notes stay in this app's data folder. It reaches out for three things:
+
+- **Looking up a title.** When you name a book or an episode, those words go to Apple's public book and podcast search, which also gives the cover. No account is used.
+- **Links.** A link you add is opened once, to get its title.
+- **Photos.** Ri reads a photo of a page with your own model, once you've allowed it in Ri. The photo goes to that model.
+
+## Try it
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev
+pnpm preview
 ```
+
+`pnpm preview` opens an invented library in a disposable data folder. `pnpm dev` runs the same thing on your own data folder, so set `APP_DATA_DIR` to a disposable one first when you're changing the app.
 
 ## Copying in notes from Ri
 
@@ -32,6 +46,7 @@ To use it for real on this computer, commit and install it as a service with `pn
 
 | Command | Purpose |
 | --- | --- |
+| `pnpm preview` | An invented library on disposable data |
 | `pnpm dev` | SSR Node server with Vite middleware, on loopback |
 | `pnpm build` | Web, Node, Worker, MCP view, action contract and migrations |
 | `pnpm start` | Production Node server |
@@ -124,6 +139,6 @@ Read AGENTS.md and `.agents/skills/build-personal-app/SKILL.md`. Append migratio
 
 React Router framework mode renders the web app on Node and Workers, then hydrates it in the browser. src/root.tsx loads authorized initial reads; src/routes.ts defines routes; src/screens.tsx owns the screens. src/main.tsx is the separate offline/MCP entry. The offline worker caches a public shell, never personalized SSR HTML. Retained service credentials use the core backend vault (AES-256-GCM with the runtime secret outside the database). Portable backups omit them. Restores require reconnecting. Sign-in provider tokens are discarded after authentication. Google sign-in and direct connectors are not enabled.
 
-## Fonts
+## License
 
-Literata, in src/literata.woff2, is under the SIL Open Font License 1.1.
+MIT. Literata is under the SIL Open Font License ([src/fonts](src/fonts)).

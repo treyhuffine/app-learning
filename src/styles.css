@@ -4,7 +4,7 @@
 /* The kit's screens (sign-in, consent, Settings, dialogs) and the palette (--app-*) come from screens.css.
    This file is Learning's own screens: print and a highlight for a source's words, bold for the person's. */
 @theme { --font-sans: var(--app-font); }
-@font-face { font-family: "Literata"; src: url("./literata.woff2") format("woff2"); font-weight: 200 900; font-display: swap; }
+@font-face { font-family: "Literata"; src: url("./fonts/literata.woff2") format("woff2"); font-weight: 200 900; font-display: swap; }
 :root {
   --app-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", system-ui, sans-serif;
   --app-serif: Literata, ui-serif, Georgia, serif;
