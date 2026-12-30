@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { Link } from "react-router";
 import { count, dayOf } from "./dates";
-import { useDesk, type NoteWithSource } from "./desk";
+import { useDesk } from "./desk";
+import type { NoteWithSource } from "./drafts";
 import { CloseIcon, SearchIcon } from "./icons";
 import { NoteRow } from "./note-row";
 import { Cover, Trouble } from "./parts";
@@ -33,5 +34,6 @@ function Results({ query, about, sourceless }: { query: string; about?: string; 
     {data.notes.map((note) => <NoteRow key={note.id} note={note} when={dayOf(note.notedAt)} named={!about} />)}
     {!data.notes.length && !named.length && <p className="none">{words.length > 1 ? "Nothing has all of those words. Try fewer." : "Nothing has that word."}</p>}
     {data.more && limit < 100 && <button type="button" className="more" onClick={() => setLimit(100)}>Show more</button>}
+    {data.more && limit >= 100 && <p className="none">These are the newest {limit}. Add a word to find older ones.</p>}
   </div>;
 }

@@ -50,6 +50,28 @@ export const pagePhotos = sqliteTable("page_photos", {
   updatedAt: text("updated_at").notNull(),
 });
 
+/**
+ * A note still being written, or changes to one that aren't saved yet, kept as they type. The id is the
+ * note's own, so saving it and keeping it can never make two. It goes once the note has the words.
+ */
+export const drafts = sqliteTable("drafts", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull().references(() => users.id),
+  /** The note's `updatedAt` when they began changing it. Null for a new note. */
+  noteUpdatedAt: text("note_updated_at"),
+  /** What it's about. A source deleted since leaves it a thought of their own. */
+  sourceId: text("source_id"),
+  mine: text("mine").notNull(),
+  theirs: text("theirs").notNull(),
+  quoting: integer("quoting", { mode: "boolean" }).notNull(),
+  page: text("page"),
+  photoId: text("photo_id"),
+  /** When they pressed Save on a new note that hasn't reached the notes yet. */
+  savedAt: text("saved_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [index("drafts_user_idx").on(table.userId, table.updatedAt)]);
+
 export const notes = sqliteTable("notes", {
   id: text("id").primaryKey(),
   userId: text("user_id").notNull().references(() => users.id),

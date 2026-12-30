@@ -1,15 +1,16 @@
+import { fits, pieces, weigh } from "./room";
 import type { Note, Sitting, SourceBrief } from "./store";
 
 /** One note on the full page: the source's words, the person's, or a photo whose words are on their way. */
-export interface Block { id: string; mine: string; theirs: string; page: string | null; photoId: string | null; position: number; /** Grows when the words change some other way than by typing. */ rev: number }
+export interface Block { id: string; mine: string; theirs: string; page: string | null; photoId: string | null; position: number; /** Meant for the source's words, even while it's blank. */ quoting: boolean; /** Grows when the words change some other way than by typing. */ rev: number }
 export type Field = "mine" | "theirs";
 export type OpenPage = { sitting: Sitting; source: SourceBrief | null; notes: Note[] };
 type Call = <T>(name: string, input: Record<string, unknown>) => Promise<T>;
 
 const STEP = 1024;
-/** Hosts limit one call's size (Ri: 64 KiB), so a long page goes in parts. */
-const PART = 30_000;
-export const isQuote = (block: Block) => !!block.theirs || !!block.photoId;
+/** Hosts limit one call's size (Ri: 64 KiB), so a long page goes in parts. One note always fits in one. */
+const PART = 56_000;
+export const isQuote = (block: Block) => block.quoting || !!block.theirs || !!block.photoId;
 const filled = (block: Block) => !!(block.mine.trim() || block.theirs.trim() || block.photoId);
 
 /**
@@ -29,9 +30,13 @@ export class PageDoc {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private saving: Promise<void> | null = null;
   private lastFilled = false;
+  /** A save was refused, so each note goes on its own until they're all in: one that can't be saved never holds up the rest. */
+  private careful = false;
+  /** The last note that grew too long and carries on in another. */
+  split: { id: string; into: string } | null = null;
 
   constructor(private call: Call, public id: string, public source: SourceBrief | null, blocks: Partial<Block>[] = []) {
-    this.blocks = (blocks.length ? blocks : [{}]).map((block, index) => this.make({ position: (index + 1) * STEP, ...block }));
+    this.blocks = (blocks.length ? blocks.flatMap(inParts) : [{}]).map((block, index) => this.make({ position: (index + 1) * STEP, ...block }));
     for (const block of this.blocks) if (filled(block)) this.dirty.add(block.id);
     this.lastFilled = this.filled;
     if (this.dirty.size) this.later();
@@ -50,7 +55,7 @@ export class PageDoc {
     const next = page.notes.map((note) => {
       const old = before.get(note.id);
       const same = old && old.mine.trim() === note.mine && old.theirs.trim() === note.theirs;
-      return { id: note.id, mine: same ? old.mine : note.mine, theirs: same ? old.theirs : note.theirs, page: note.page, photoId: note.photoId, position: note.position, rev: old ? old.rev + (same ? 0 : 1) : 0 };
+      return { id: note.id, mine: same ? old.mine : note.mine, theirs: same ? old.theirs : note.theirs, page: note.page, photoId: note.photoId, position: note.position, quoting: !!note.theirs || (!!old?.quoting && !!same), rev: old ? old.rev + (same ? 0 : 1) : 0 };
     });
     this.stored = new Set(next.map((block) => block.id));
     // The note they're about to write stays where it is.
@@ -62,7 +67,7 @@ export class PageDoc {
     this.changed();
   }
   private make(block: Partial<Block>): Block {
-    return { id: crypto.randomUUID(), mine: "", theirs: "", page: null, photoId: null, position: STEP, rev: 0, ...block };
+    return { id: crypto.randomUUID(), mine: "", theirs: "", page: null, photoId: null, position: STEP, quoting: !!block.theirs, rev: 0, ...block };
   }
   subscribe = (listener: () => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
   snapshot = () => this.version;
@@ -83,11 +88,17 @@ export class PageDoc {
     if (this.filled !== this.lastFilled) this.changed();
   }
   /** Words that came some other way: talking, or a photo. */
-  put(id: string, words: Partial<Pick<Block, "mine" | "theirs" | "page" | "photoId">>) {
+  put(id: string, words: Partial<Pick<Block, "mine" | "theirs" | "page" | "photoId" | "quoting">>) {
     const block = this.blocks[this.at(id)];
     if (!block) return;
     Object.assign(block, words); block.rev++;
     this.mark(block); this.changed();
+  }
+  /** Put a note in, as several when it's long. Answers with the last of them. */
+  add(index: number, block: Partial<Block>) {
+    let last!: Block;
+    inParts(block).forEach((part, offset) => { last = this.insert(index + offset, part); });
+    return last;
   }
   insert(index: number, block: Partial<Block> = {}) {
     const before = this.blocks[index - 1]?.position ?? (this.blocks[index]?.position ?? STEP * 2) - STEP * 2;
@@ -140,27 +151,58 @@ export class PageDoc {
     if (this.dirty.size || this.removed.size) return this.save();
   }
   private async send() {
+    for (const block of this.blocks.filter((block) => this.dirty.has(block.id) && !fits(block))) this.fit(block);
+    if (this.careful) return this.sendEach();
     const blocks: Block[] = [];
     let size = 0;
     for (const block of this.blocks) {
       if (!this.dirty.has(block.id)) continue;
-      size += (block.mine.length + block.theirs.length) * 2 + 200;
+      size += weigh(block.mine) + weigh(block.theirs) + 300;
       if (blocks.length && (size > PART || blocks.length >= 60)) break;
-      blocks.push({ ...block });
+      blocks.push(block);
     }
-    const removed = [...this.removed].slice(0, 60);
+    try { await this.sendSome(blocks, [...this.removed].slice(0, 60)); }
+    catch (error) { this.careful = true; throw error; }
+  }
+  private async sendEach() {
+    let failed: unknown, inARow = 0;
+    const each = async (blocks: Block[], removed: string[]) => {
+      try { await this.sendSome(blocks, removed); inARow = 0; } catch (error) { failed ??= error; inARow++; }
+    };
+    for (const id of [...this.removed]) if (inARow < 3) await each([], [id]);
+    // In the order they were last tried, since one that fails goes to the back. Several in a row means it isn't the notes.
+    for (const id of [...this.dirty]) { const block = this.blocks[this.at(id)]; if (block && inARow < 3) await each([block], []); }
+    if (failed) throw failed;
+    this.careful = false;
+  }
+  private async sendSome(blocks: Block[], removed: string[]) {
     // Taken off before it's sent, so what's typed meanwhile counts as new.
     for (const block of blocks) this.dirty.delete(block.id);
     for (const id of removed) this.removed.delete(id);
     try {
       await this.call("save_page", { id: this.id, sourceId: this.source?.id ?? null, removed,
-        blocks: blocks.map(({ rev: _rev, ...block }) => ({ ...block, ...(block.page === null ? { page: undefined } : {}) })) });
+        blocks: blocks.map(({ rev: _rev, quoting: _quoting, ...block }) => ({ ...block, ...(block.page === null ? { page: undefined } : {}) })) });
       for (const block of blocks) this.stored.add(block.id);
       for (const id of removed) this.stored.delete(id);
     } catch (error) {
-      for (const block of blocks) if (this.at(block.id) >= 0 && filled(this.blocks[this.at(block.id)])) this.dirty.add(block.id);
+      for (const { id } of blocks) if (this.at(id) >= 0 && filled(this.blocks[this.at(id)])) this.dirty.add(id);
       for (const id of removed) this.removed.add(id);
       throw error;
     }
   }
+  /** One that grew too long carries on in the next note. */
+  private fit(block: Block) {
+    const [first, ...rest] = inParts(block), index = this.at(block.id);
+    Object.assign(block, { mine: "", theirs: "", ...first }); block.rev++;
+    rest.forEach((part, offset) => { this.split = { id: block.id, into: this.insert(index + 1 + offset, part).id }; });
+    this.changed();
+  }
+}
+
+/** A note as one or more that fit, the source's words first. The photo and page number stay with the first. */
+function inParts(block: Partial<Block>): Partial<Block>[] {
+  const { mine = "", theirs = "", ...rest } = block;
+  if (fits({ mine, theirs })) return [block];
+  const [first, ...others] = [...pieces(theirs).map((part) => ({ theirs: part, mine: "" })), ...pieces(mine).map((part) => ({ theirs: "", mine: part }))];
+  return [{ ...rest, ...first }, ...others];
 }

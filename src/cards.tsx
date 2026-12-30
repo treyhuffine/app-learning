@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { ViewCard, useAppClient } from "@app-builder/core/react";
 import { dayOf } from "./dates";
-import { Desk, type NoteWithSource } from "./desk";
+import { Desk } from "./desk";
+import type { NoteWithSource } from "./drafts";
 import { Cover, Words } from "./parts";
 
 /** The card show_notes draws in a chat. A note opens its book, full screen. */

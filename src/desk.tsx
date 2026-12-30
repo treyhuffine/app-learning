@@ -1,5 +1,6 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useAppClient } from "@app-builder/core/react";
+import { Drafts, filled, type Draft, type NoteWithSource } from "./drafts";
 import { PageDoc, type Block, type OpenPage } from "./page-doc";
 import type { PhotoState } from "./page-photo";
 import type { Kind } from "./schema";
@@ -9,10 +10,7 @@ import { refreshAll, useKept } from "./use-kept";
 /** A source as the library lists it. */
 export type Listed = SourceBrief & { url: string | null; finishedAt: string | null; usedAt: string; updatedAt: string; notes: number };
 export type Library = { sources: Listed[]; thoughts: { notes: number; last: string | null } };
-export type NoteWithSource = Note & { source: SourceBrief | null };
 export type Found = { kind: Kind; title: string; author: string; url: string | null; cover: string | null };
-/** A note being written, or one being changed (`was`). */
-export interface Draft { id: string; was: Note | null; source: SourceBrief | null; mine: string; theirs: string; quoting: boolean; page: string | null; photoId: string | null; problem: string }
 
 const DAY = 86_400_000;
 /** What they're in the middle of: a book not finished lately, or anything else from the last week. */
@@ -24,17 +22,25 @@ interface Desk {
   library: Library | undefined;
   /** The source on screen, which a new note is about: null on their own thoughts, undefined anywhere else. */
   setHere(source: SourceBrief | null | undefined): void;
-  draft: Draft | null;
-  newDraft(source?: SourceBrief | null): Draft;
-  /** What's half written on the computer's Timeline while they look elsewhere. */
-  resting: React.RefObject<Draft | null>;
+  /** What's written and not in the notes yet. */
+  drafts: Drafts;
+  /** What a new note is about unless they say otherwise. */
+  about: SourceBrief | null;
+  /** The note open on the sheet. */
+  writing: string | null;
   openNote(source?: SourceBrief | null): void;
   editNote(note: NoteWithSource): void;
+  /** Go on with one that isn't saved yet. */
+  reopen(draft: Draft): void;
   closeNote(): void;
-  saveNote(draft: Draft): Promise<void>;
+  throwAway(id: string): void;
+  saveNote(id: string): Promise<void>;
   deleteNote(note: Note): Promise<void>;
-  /** Notes just saved, shown until the app's own list has them. */
-  fresh: NoteWithSource[];
+  /** Carry on with a note on the full page. */
+  toFullPage(id: string): void;
+  /** Whether the host is listening to them talk. The words aren't here yet, so nothing is saved until they are. */
+  listening: boolean;
+  setListening(listening: boolean): void;
   page: PageDoc | null;
   pageShown: boolean;
   startPage(source: SourceBrief | null, words?: Partial<Block>[]): void;
@@ -45,6 +51,8 @@ interface Desk {
   finished: OpenPage | null;
   keepWriting(): Promise<void>;
   closeFinished(): void;
+  /** It's been deleted, so nothing here is about it any more. */
+  forgetSource(id: string): void;
   /** Add a source, answering the one they already have if it's there. */
   addSource(found: Pick<Found, "kind" | "title" | "author"> & Partial<Found>): Promise<SourceBrief>;
   photos: Record<string, PhotoState>;
@@ -60,21 +68,27 @@ export function useDesk() {
   return desk;
 }
 
+/** Redraws when what's not saved yet changes. Typing doesn't count, so no list redraws with every letter. */
+export function useDrafts() {
+  const { drafts } = useDesk();
+  useSyncExternalStore(drafts.subscribe, drafts.snapshot, drafts.snapshot);
+  return drafts;
+}
+
 /** What outlives any one screen: the note being written, the open page, and photos still being read. */
 export function Desk({ children }: { children: React.ReactNode }) {
   const client = useAppClient();
   const { call } = client;
   const { data: library } = useKept<Library>("list_library");
   const here = useRef<SourceBrief | null | undefined>(undefined);
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [fresh, setFresh] = useState<NoteWithSource[]>([]);
+  const [writing, setWriting] = useState<string | null>(null);
+  const [listening, setListening] = useState(false);
   const [page, setPage] = useState<PageDoc | null>(null);
   const [pageShown, setPageShown] = useState(false);
   const [finished, setFinished] = useState<OpenPage | null>(null);
   const [toast, setToast] = useState("");
   const pageNow = useRef(page); pageNow.current = page;
-  const freshNow = useRef(fresh); freshNow.current = fresh;
-  const resting = useRef<Draft | null>(null);
+  const writingNow = useRef(writing); writingNow.current = writing;
 
   const quiet = useRef<ReturnType<typeof setTimeout>>(undefined);
   const say = useCallback((text: string) => { setToast(text); clearTimeout(quiet.current); quiet.current = setTimeout(() => setToast(""), 2600); }, []);
@@ -130,61 +144,56 @@ export function Desk({ children }: { children: React.ReactNode }) {
   }, [call]);
 
   const middle = useMemo(() => library?.sources.filter(inTheMiddle) ?? [], [library]);
-  const newDraft = useCallback<Desk["newDraft"]>((source) => {
-    const latest = middle[0];
-    // What they're on, or what they've been in the middle of these two weeks. Otherwise a thought of their own.
-    const about = source !== undefined ? source : here.current !== undefined ? here.current : latest && Date.now() - Date.parse(latest.usedAt) < 14 * DAY ? latest : null;
-    return { id: crypto.randomUUID(), was: null, source: about, mine: "", theirs: "", quoting: false, page: null, photoId: null, problem: "" };
-  }, [middle]);
-  const openNote = useCallback<Desk["openNote"]>((source) => setDraft(newDraft(source)), [newDraft]);
-  const editNote = useCallback<Desk["editNote"]>(({ source, ...note }) => setDraft({ id: note.id, was: note, source, mine: note.mine, theirs: note.theirs, quoting: !!note.theirs || !!note.photoId, page: note.page, photoId: note.photoId, problem: "" }), []);
-  const saveNote = useCallback<Desk["saveNote"]>(async (written) => {
-    const { was, source, photoId } = written;
-    const words = { mine: written.mine.trim(), theirs: written.theirs.trim(), page: written.page };
-    if (was) {
-      // Changed in place, so it's still here to fix if the app says no.
-      const latest = photoId && !was.theirs ? photos[photoId]?.words : undefined;
-      const change = { mine: words.mine, theirs: words.theirs || latest || "", page: words.page, sourceId: source?.id ?? null };
-      const send = (expectedUpdatedAt: string) => call<Note>("update_note", { id: was.id, expectedUpdatedAt, ...change });
-      await send(was.updatedAt).catch(async (error) => {
-        // One saved a moment ago may still be on its way, and carries this device's time until it's read back.
-        // A photo's words may have arrived too. Only different words are someone else's change.
-        for (let turn = 0; ; turn++) {
-          const [now] = (await call<{ notes: Note[] }>("list_notes", { ids: [was.id] })).notes;
-          if (now) { if (now.mine !== was.mine || (now.theirs !== was.theirs && (was.theirs || !photoId))) throw error; return send(now.updatedAt); }
-          if (turn > 8 || !freshNow.current.some((note) => note.id === was.id)) throw error;
-          await wait(500);
-        }
-      });
-      setFresh((all) => all.map((note) => note.id === was.id ? { ...note, ...change, source } : note));
-      setDraft(null); refreshAll();
-      return;
-    }
-    const at = new Date().toISOString();
-    const shown: NoteWithSource = { id: written.id, ...words, photoId, notedAt: at, updatedAt: at, sourceId: source?.id ?? null, sittingId: null, position: 0, source };
-    setFresh((all) => [shown, ...all.filter((note) => note.id !== shown.id)]);
-    setDraft(null);
-    try {
-      await client.save("save_note", { id: written.id, ...words, sourceId: source?.id ?? null, photoId, notedAt: at });
-      client.didChange(source ? `Saved a note from “${source.title}”` : "Saved a thought");
-      if (client.embedded) refreshAll();
-      say("Saved");
-    } catch (error) {
-      setFresh((all) => all.filter((note) => note.id !== shown.id));
-      setDraft({ ...written, problem: problemOf(error) });
-    }
-  }, [call, client, photos, say]);
+  const latest = middle[0];
+  // What they're on, or what they've been in the middle of these two weeks. Otherwise a thought of their own.
+  const about = latest && Date.now() - Date.parse(latest.usedAt) < 14 * DAY ? latest : null;
+  const now = useRef({ client, call, say }); now.current = { client, call, say };
+  const [drafts] = useState(() => new Drafts((name, input) => now.current.call(name, input), {
+    // In a browser a new note waits on the device until it can go. Inside an assistant there's nowhere to keep it, so it's sent now.
+    queue: client.embedded ? undefined : (input) => now.current.client.save("save_note", input),
+    onSaved: ({ source }, isNew) => {
+      const { client, say } = now.current;
+      if (isNew) { client.didChange(source ? `Saved a note from “${source.title}”` : "Saved a thought"); say("Saved"); }
+      if (client.embedded || !isNew) refreshAll();
+    },
+  }));
+  useEffect(() => {
+    void drafts.load();
+    // Coming back to it, perhaps from another device. Leaving, the last words go too.
+    const seen = () => { if (document.visibilityState === "visible") void drafts.load(); else void drafts.keep().catch(() => {}); };
+    const leaving = () => { void drafts.keep().catch(() => {}); };
+    const asking = (event: BeforeUnloadEvent) => { if (drafts.waiting) { leaving(); event.preventDefault(); } };
+    const online = () => drafts.retry();
+    // The app's own lists have what was saved a while ago.
+    const settling = setInterval(() => drafts.settle(navigator.onLine), 5000);
+    document.addEventListener("visibilitychange", seen); window.addEventListener("pagehide", leaving); window.addEventListener("beforeunload", asking); window.addEventListener("online", online);
+    return () => { clearInterval(settling); drafts.stop(); document.removeEventListener("visibilitychange", seen); window.removeEventListener("pagehide", leaving); window.removeEventListener("beforeunload", asking); window.removeEventListener("online", online); };
+  }, [drafts]);
+  useEffect(() => { for (const photo of Object.values(photos)) if (photo.state === "done") drafts.photoRead(photo.id, photo.words, photo.page); }, [drafts, photos, writing]);
+
+  const openNote = useCallback<Desk["openNote"]>((source) => setWriting(drafts.begin(source !== undefined ? source : here.current !== undefined ? here.current : about)), [drafts, about]);
+  const editNote = useCallback<Desk["editNote"]>((note) => setWriting(drafts.edit(note)), [drafts]);
+  const reopen = useCallback<Desk["reopen"]>((draft) => setWriting(drafts.reopen(draft.id)), [drafts]);
+  const closeNote = useCallback(() => { if (writingNow.current) drafts.close(writingNow.current); setWriting(null); }, [drafts]);
+  const throwAway = useCallback<Desk["throwAway"]>((id) => {
+    const draft = drafts.get(id);
+    drafts.drop(id);
+    // A photo only this one had goes with it.
+    if (draft?.photoId && !draft.was) { unsent.current.delete(draft.photoId); void call("drop_page_photo", { id: draft.photoId }).catch(() => {}); }
+    if (writingNow.current === id) setWriting(null);
+  }, [drafts, call]);
+  const saveNote = useCallback<Desk["saveNote"]>(async (id) => {
+    const isNew = !drafts.get(id)?.was;
+    const saving = drafts.save(id);
+    // A new one is on its way, so they can go on. If it can't be saved it says so in the list. A change stays here until it's in.
+    if (isNew) { if (writingNow.current === id) setWriting(null); await saving.catch(() => {}); return; }
+    if (await saving && writingNow.current === id) setWriting(null);
+  }, [drafts]);
   const deleteNote = useCallback<Desk["deleteNote"]>(async (note) => {
     await call("delete_note", { id: note.id });
-    setFresh((all) => all.filter((item) => item.id !== note.id));
-    setDraft(null); refreshAll(); say("Deleted");
-  }, [call, say]);
-  // The app's own lists have it by now.
-  useEffect(() => {
-    if (!fresh.length) return;
-    const timer = setTimeout(() => { if (navigator.onLine) setFresh((all) => all.filter((note) => Date.now() - Date.parse(note.updatedAt) < 20_000)); }, 21_000);
-    return () => clearTimeout(timer);
-  }, [fresh]);
+    drafts.forgetNote(note.id);
+    setWriting(null); refreshAll(); say("Deleted");
+  }, [drafts, call, say]);
 
   // The full page
 
@@ -214,19 +223,33 @@ export function Desk({ children }: { children: React.ReactNode }) {
     window.addEventListener("beforeunload", asking);
     return () => { document.removeEventListener("visibilitychange", hidden); window.removeEventListener("pagehide", leaving); window.removeEventListener("beforeunload", asking); };
   }, [page]);
-  const startPage = useCallback<Desk["startPage"]>((source, words = []) => {
+  const startPage = useCallback((source: SourceBrief | null, words: Partial<Block>[] = []): PageDoc => {
     const now = pageNow.current;
-    setDraft(null); setFinished(null); setPageShown(true);
+    setFinished(null); setPageShown(true);
     if (now && now.source?.id === source?.id) {
       const last = now.blocks[now.blocks.length - 1];
       if (words.length && !last.mine && !last.theirs && !last.photoId) now.remove(last.id);
-      for (const block of words) now.insert(now.blocks.length, block);
-      return;
+      for (const block of words) now.add(now.blocks.length, block);
+      return now;
     }
     // Starting another finishes this one, once its last words are in.
     if (now?.waiting) void now.save().catch(() => {});
-    setPage(new PageDoc(call, crypto.randomUUID(), source, words));
+    const next = new PageDoc(call, crypto.randomUUID(), source, words);
+    pageNow.current = next; setPage(next);
+    return next;
   }, [call]);
+  const toFullPage = useCallback<Desk["toFullPage"]>((id) => {
+    const draft = drafts.get(id);
+    if (!draft) return;
+    const { mine, theirs, page, photoId } = draft, words: Partial<Block>[] = [];
+    if (theirs.trim() || photoId) words.push({ theirs, page, photoId });
+    if (mine.trim() || words.length) words.push({ mine });
+    const doc = startPage(draft.source, filled(draft) ? words : []);
+    // It's only forgotten here once the page has it.
+    const saved = async () => { for (;;) try { await doc.save(); return; } catch { await wait(4000); } };
+    if (filled(draft)) drafts.moveTo(id, saved()); else drafts.drop(id);
+    setWriting(null);
+  }, [drafts, startPage]);
   const putAway = useCallback(() => {
     const now = pageNow.current;
     setPageShown(false);
@@ -254,10 +277,14 @@ export function Desk({ children }: { children: React.ReactNode }) {
     refreshAll();
   }, [call, finished]);
   const closeFinished = useCallback(() => { setFinished(null); setPageShown(false); }, []);
+  const forgetSource = useCallback<Desk["forgetSource"]>((id) => {
+    drafts.forgetSource(id);
+    if (pageNow.current?.source?.id === id) { pageNow.current.stop(); setPage(null); setPageShown(false); }
+  }, [drafts]);
 
   const value = useMemo<Desk>(() => ({
-    library, setHere: (source) => { here.current = source; }, draft, newDraft, resting, openNote, editNote, closeNote: () => setDraft(null), saveNote, deleteNote, fresh,
-    page, pageShown, startPage, putAway, showPage, finishPage, finished, keepWriting, closeFinished, addSource, photos, addPhoto, readPhoto, toast, say,
-  }), [library, draft, newDraft, openNote, editNote, saveNote, deleteNote, fresh, page, pageShown, startPage, putAway, showPage, finishPage, finished, keepWriting, closeFinished, addSource, photos, addPhoto, readPhoto, toast, say]);
+    library, setHere: (source) => { here.current = source; }, drafts, about, writing, openNote, editNote, reopen, closeNote, throwAway, saveNote, deleteNote, toFullPage, listening, setListening,
+    page, pageShown, startPage, putAway, showPage, finishPage, finished, keepWriting, closeFinished, forgetSource, addSource, photos, addPhoto, readPhoto, toast, say,
+  }), [library, drafts, about, writing, openNote, editNote, reopen, closeNote, throwAway, saveNote, deleteNote, toFullPage, listening, page, pageShown, startPage, putAway, showPage, finishPage, finished, keepWriting, closeFinished, forgetSource, addSource, photos, addPhoto, readPhoto, toast, say]);
   return <DeskContext.Provider value={value}>{children}</DeskContext.Provider>;
 }

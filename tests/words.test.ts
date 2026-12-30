@@ -4,7 +4,8 @@ import { readOldNote } from "../scripts/old-notes";
 import { looksLikeLink, publicLink } from "../src/lookup";
 import { PageDoc } from "../src/page-doc";
 import { parseReading } from "../src/page-photo";
-import { roots } from "../src/roots";
+import { NOTE_ROOM, pieces, weigh } from "../src/room";
+import { roots, spellings } from "../src/roots";
 
 test("what the model read is taken however it's wrapped", () => {
   assert.deepEqual(parseReading('{"words": "A field, she said.", "page": "119"}'), { words: "A field, she said.", page: "119" });
@@ -59,7 +60,55 @@ test("a long page goes in parts a host will take", async () => {
   const sizes: number[] = [];
   const doc = new PageDoc(async <T>(_name: string, input: Record<string, unknown>) => { sizes.push(JSON.stringify(input).length); return {} as T; }, "page", null, Array.from({ length: 90 }, (_, index) => ({ mine: `${index} ${"word ".repeat(300)}` })));
   await doc.save(); doc.stop();
-  assert.ok(sizes.length > 3 && sizes.every((size) => size < 60_000), sizes.join(" "));
+  assert.ok(sizes.length >= 3 && sizes.every((size) => size < 64_000), sizes.join(" "));
+});
+
+/** What a host counts: bytes of JSON. */
+const sizeOf = (input: unknown) => new TextEncoder().encode(JSON.stringify(input)).length;
+type Sent = { blocks: { id: string; mine: string; theirs: string; position: number }[]; removed: string[] };
+
+test("a passage too long for one note becomes several, with every word in order", async () => {
+  // Russian takes two bytes a letter, which is what a host counts.
+  const sentence = "Мы видим то, что ожидаем увидеть. ", passage = Array.from({ length: 40 }, (_, index) => `${index}. ${sentence.repeat(40)}`.trim()).join("\n");
+  assert.ok(weigh(passage) > NOTE_ROOM * 1.5);
+  const parts = pieces(passage);
+  assert.ok(parts.length > 1 && parts.every((part) => weigh(part) <= NOTE_ROOM));
+  assert.equal(parts.join("\n"), passage, "cut between paragraphs");
+  const words = (text: string) => text.split(/\s+/).filter(Boolean).join(" ");
+  // With no paragraphs, sentences or spaces to cut at, still nothing is lost.
+  for (const text of ["word ".repeat(30_000), "x".repeat(120_000), "🙂".repeat(30_000)]) { const cut = pieces(text); assert.ok(cut.every((part) => weigh(part) <= NOTE_ROOM && !/^[\udc00-\udfff]|[\ud800-\udbff]$/.test(part))); assert.equal(words(cut.join(text.includes(" ") ? " " : "")), words(text)); }
+
+  const saved = new Map<string, { theirs: string; mine: string; position: number }>();
+  const doc = new PageDoc(async <T>(_name: string, input: Record<string, unknown>) => { assert.ok(sizeOf(input) < 64 * 1024, String(sizeOf(input))); for (const block of (input as Sent).blocks) saved.set(block.id, block); return {} as T; }, "page", null);
+  doc.write(doc.blocks[0].id, "mine", "Before it");
+  const quote = doc.insert(1, { theirs: "Short" });
+  doc.insert(2, { mine: "After it" });
+  doc.write(quote.id, "theirs", passage);
+  await doc.save(); doc.stop();
+  const inOrder = [...saved.values()].sort((a, b) => a.position - b.position);
+  assert.equal(inOrder.map((block) => block.theirs).filter(Boolean).join("\n"), passage);
+  assert.deepEqual([inOrder[0].mine, inOrder.at(-1)?.mine], ["Before it", "After it"]);
+  assert.equal(doc.split?.id, quote.id, "so the cursor can follow");
+});
+
+test("a note the app won't take doesn't hold back the others", async () => {
+  const saved = new Set<string>();
+  const doc = new PageDoc(async <T>(_name: string, input: Record<string, unknown>) => {
+    const { blocks } = input as Sent;
+    if (blocks.some((block) => block.mine.startsWith("refused"))) throw new Error("Not that one.");
+    for (const block of blocks) saved.add(block.mine);
+    return {} as T;
+  }, "page", null, ["refused 1", "refused 2", "refused 3", "refused 4", "one", "two"].map((mine) => ({ mine })));
+  await assert.rejects(doc.save(), /Not that one/);
+  await assert.rejects(doc.save()); await assert.rejects(doc.save());
+  assert.deepEqual([...saved].sort(), ["one", "two"], "even behind several that are refused");
+  assert.match(doc.trouble, /Not that one/);
+  doc.write(doc.blocks[0].id, "mine", "fine now");
+  await assert.rejects(doc.save()); await assert.rejects(doc.save());
+  assert.ok(saved.has("fine now"));
+  for (const block of doc.blocks.slice(1, 4)) doc.write(block.id, "mine", "fine too");
+  await doc.save(); doc.stop();
+  assert.deepEqual([doc.waiting, doc.trouble], [false, ""]);
 });
 
 test("news from the server leaves the line they're about to write", () => {
@@ -80,4 +129,12 @@ test("a search looks for a word's root, which is always the start of the word", 
   assert.deepEqual(roots("“Don’t,” she said."), ["don't", "she", "said"]);
   assert.deepEqual(roots("C++ 10% #1"), ["c++", "10%", "#1"]);
   assert.deepEqual([roots("?"), roots("  ")], [["?"], []]);
+});
+
+test("a word from outside English is looked for with its capitals too", () => {
+  assert.deepEqual(spellings("привычк"), ["привычк", "Привычк", "ПРИВЫЧК"]);
+  assert.deepEqual(spellings("école"), ["école", "École"], "SQLite lowercases the English letters itself");
+  assert.deepEqual(spellings("naïve"), ["naïve", "naÏve"]);
+  assert.deepEqual(spellings("plain"), ["plain"]);
+  assert.deepEqual(spellings("straße"), ["straße"]);
 });

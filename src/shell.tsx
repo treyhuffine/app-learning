@@ -22,8 +22,8 @@ export function Shell({ children }: { children: React.ReactNode }) {
   return <Desk><Frame>{children}</Frame></Desk>;
 }
 function Frame({ children }: { children: React.ReactNode }) {
-  const { pathname } = useLocation(), { draft, pageShown, openNote, page, showPage, toast } = useDesk();
-  const over = !!draft || pageShown;
+  const { pathname } = useLocation(), { writing, pageShown, openNote, page, showPage, toast } = useDesk();
+  const over = !!writing || pageShown;
   useEffect(() => { window.scrollTo(0, 0); }, [pathname]);
   useEffect(() => {
     const key = (event: KeyboardEvent) => {

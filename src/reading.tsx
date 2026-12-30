@@ -3,10 +3,10 @@ import { flushSync } from "react-dom";
 import { useAppClient } from "@app-builder/core/react";
 import { count } from "./dates";
 import { useDesk } from "./desk";
-import { CameraIcon, DownIcon, KeyboardIcon, PenIcon } from "./icons";
+import { CameraIcon, DownIcon, KeyboardIcon, PenIcon, QuoteIcon } from "./icons";
 import { usePhotoPicker } from "./mark-photo";
 import { isQuote, type Block, type Field, type PageDoc } from "./page-doc";
-import { Cover, Editable, PhotoWords, Talk, Trouble, Words, caretIn, joined, placeCaret, stay, textOf } from "./parts";
+import { Cover, Editable, PhotoWords, Talk, Trouble, Words, caretIn, joined, placeCaret, stay, takesPhotos, textOf } from "./parts";
 import { SourcePicker } from "./source-picker";
 
 /** Over everything while they read: the page they're writing on, then what they wrote once it's done. */
@@ -20,10 +20,14 @@ export function Reading() {
 const About = ({ doc }: { doc: PageDoc }) => <>{doc.source ? <Cover source={doc.source} size="chip" /> : <PenIcon size={18} />}<b>{doc.source?.title ?? "My thoughts"}</b></>;
 
 function Page({ doc }: { doc: PageDoc }) {
-  const client = useAppClient(), { putAway, finishPage, addPhoto, photos } = useDesk();
+  const client = useAppClient(), { putAway, finishPage, addPhoto, photos, listening } = useDesk();
   useSyncExternalStore(doc.subscribe, doc.snapshot, doc.snapshot);
   const words = useRef(new Map<string, HTMLElement>()), scroll = useRef<HTMLDivElement>(null);
   const at = useRef<{ id: string; field: Field } | null>(null);
+  /** The same, for what the buttons say about it. */
+  const [on, setOn] = useState<string | null>(null);
+  /** What was just pasted as several notes, until they type or go somewhere else. */
+  const pasted = useRef<{ first: string; before: string; lines: string[]; after: string; rest: string[] } | null>(null);
   /** The note they've typed in since they opened the page or last talked. */
   const typed = useRef<string | null>(null);
   const [typing, setTyping] = useState(false);
@@ -85,21 +89,23 @@ function Page({ doc }: { doc: PageDoc }) {
     const lines = event.clipboardData.getData("text/plain").split(/\r?\n+/).map((line) => line.trim()).filter(Boolean);
     const element = words.current.get(id + field);
     if (field !== "mine" || lines.length < 2 || !element) return;
-    // Several lines are several notes.
+    // Several lines are several notes. "Their words" makes them one passage.
     event.preventDefault();
     getSelection()?.deleteFromDocument();
     const text = textOf(element), letter = caretIn(element) ?? text.length, before = text.slice(0, letter), after = text.slice(letter);
     then(() => {
       const index = doc.at(id);
       doc.put(id, { mine: before.trim() ? joined(before, lines[0]) : lines[0] });
-      lines.slice(1).forEach((line, offset) => { doc.insert(index + 1 + offset, { mine: offset === lines.length - 2 && after.trim() ? joined(line, after) : line }); });
-      return { id: doc.blocks[index + lines.length - 1].id, field: "mine", letter: "end" };
+      const rest = lines.slice(1).map((line, offset) => doc.insert(index + 1 + offset, { mine: offset === lines.length - 2 && after.trim() ? joined(line, after) : line }).id);
+      pasted.current = { first: id, before, lines, after, rest };
+      return { id: rest[rest.length - 1], field: "mine", letter: "end" };
     });
   }, [doc, then]);
 
   // React's own beforeinput isn't the browser's, and only the browser's sees Return on every phone keyboard.
   useEffect(() => {
-    const area = scroll.current!;
+    const area = scroll.current;
+    if (!area) return;
     let shift = false;
     const where = (event: Event) => { const element = (event.target as HTMLElement).closest<HTMLElement>("[data-block]"); return element ? { id: element.dataset.block!, field: element.dataset.field as Field } : null; };
     const key = (event: KeyboardEvent) => {
@@ -125,7 +131,8 @@ function Page({ doc }: { doc: PageDoc }) {
     };
     area.addEventListener("keydown", key); area.addEventListener("beforeinput", input);
     return () => { area.removeEventListener("keydown", key); area.removeEventListener("beforeinput", input); };
-  }, [next, back, seen]);
+    // Choosing what it's about takes the page's place, and coming back is a new one to listen to.
+  }, [next, back, seen, picking]);
   // Opening it is meant for writing, so the cursor goes to the end.
   const end = useCallback(() => then(() => {
     const last = doc.blocks[doc.blocks.length - 1];
@@ -142,15 +149,22 @@ function Page({ doc }: { doc: PageDoc }) {
     else go(last.id, "mine", "end");
   }, [doc, go]);
   useEffect(() => {
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") putAway(); };
+    const escape = (event: KeyboardEvent) => { if (event.key !== "Escape") return; if (picking) setPicking(false); else putAway(); };
     document.addEventListener("keydown", escape);
     return () => document.removeEventListener("keydown", escape);
-  }, [putAway]);
+  }, [putAway, picking]);
+  // A note that grew too long carries on in the next, and so do they.
+  useEffect(() => {
+    const { split } = doc;
+    if (!split) return;
+    doc.split = null;
+    if (at.current?.id === split.id) go(split.into, isQuote(doc.blocks[doc.at(split.into)]) ? "theirs" : "mine", "end");
+  }, [doc, doc.version, go]);
   // The words in a photo came.
   useEffect(() => {
     for (const block of doc.blocks) {
       const photo = block.photoId && !block.theirs ? photos[block.photoId] : undefined;
-      if (photo?.state === "done") doc.put(block.id, { theirs: photo.words, page: photo.page });
+      if (photo?.state === "done") doc.put(block.id, { theirs: photo.words, page: photo.page, quoting: true });
     }
   }, [doc, doc.version, photos]);
   useEffect(() => client.setSection({ title: doc.source ? `Reading ${doc.source.title}` : "A page of thoughts", path: doc.source ? `/sources/${doc.source.id}` : "/" }), [client.setSection, doc.source]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -166,35 +180,58 @@ function Page({ doc }: { doc: PageDoc }) {
   /** Each time they talk is a new note, unless they're partway through typing a sentence, or on an empty line. */
   const heard = (text: string) => {
     const index = at.current ? doc.at(at.current.id) : -1, on = doc.blocks[index < 0 ? doc.blocks.length - 1 : index];
+    pasted.current = null;
+    // They're reading a passage out loud.
+    if (on.quoting && !on.theirs.trim() && !on.photoId) { doc.put(on.id, { theirs: joined(on.theirs, text) }); requestAnimationFrame(() => go(on.id, "theirs", "end")); return; }
     const partway = typed.current === on.id && !/[.!?…]["”’)\]]*\s*$/.test(on.mine);
     typed.current = null;
     if (isQuote(on) || (on.mine.trim() && !partway)) { const made = doc.insert(doc.at(on.id) + 1, { mine: text }); requestAnimationFrame(() => go(made.id, "mine", "end")); return; }
     doc.put(on.id, { mine: joined(on.mine, text) });
     requestAnimationFrame(() => go(on.id, "mine", "end"));
   };
+  /** What they've written, talked or pasted turns out to be the source's words, or the other way around. */
+  const quote = () => {
+    const run = pasted.current; pasted.current = null;
+    const id = run ? run.first : at.current?.id ?? doc.blocks[doc.blocks.length - 1].id, index = doc.at(id), block = doc.blocks[index];
+    if (!block) return;
+    then(() => {
+      if (run && run.rest.every((id) => doc.at(id) >= 0)) {
+        // One passage, and what they'd written around it stays theirs.
+        for (const id of run.rest) doc.remove(id);
+        const theirs = run.lines.join("\n");
+        const last = run.before.trim() ? (doc.put(id, { mine: run.before }), doc.add(index + 1, { theirs })) : (doc.remove(id), doc.add(index, { theirs }));
+        if (run.after.trim()) doc.insert(doc.at(last.id) + 1, { mine: run.after });
+        return { id: last.id, field: "theirs", letter: "end" };
+      }
+      if (!isQuote(block)) { doc.put(id, { quoting: true, theirs: block.mine, mine: "" }); return { id, field: "theirs", letter: "end" }; }
+      if (!block.photoId && !block.mine.trim()) { doc.put(id, { quoting: false, mine: block.theirs, theirs: "" }); return { id, field: "mine", letter: "end" }; }
+    });
+  };
   const field = (block: Block, name: Field) => ({
     ref: (element: HTMLElement | null) => { if (element) words.current.set(block.id + name, element); else words.current.delete(block.id + name); },
     value: block[name], rev: block.rev, "data-block": block.id, "data-field": name,
-    onText: (text: string) => { typed.current = block.id; doc.write(block.id, name, text); const element = words.current.get(block.id + name); if (element) seen(element); },
-    onFocus: () => { at.current = { id: block.id, field: name }; setTyping(true); }, onBlur: () => setTyping(false),
+    onText: (text: string) => { typed.current = block.id; pasted.current = null; doc.write(block.id, name, text); const element = words.current.get(block.id + name); if (element) seen(element); },
+    onFocus: () => { const was = pasted.current; if (was && block.id !== was.first && !was.rest.includes(block.id)) pasted.current = null; at.current = { id: block.id, field: name }; setOn(block.id); setTyping(true); }, onBlur: () => setTyping(false),
     onPaste: (event: React.ClipboardEvent) => paste(block.id, name, event),
   });
+  const current = doc.blocks[doc.at(on ?? "")] ?? doc.blocks[doc.blocks.length - 1];
   if (picking) return <div className="reading"><SourcePicker title="What are you reading?" onBack={() => setPicking(false)} onPick={(source) => { doc.changeSource(source); setPicking(false); }} /></div>;
   return <div className="reading" role="dialog" aria-modal="true" aria-label={doc.source ? `Notes on ${doc.source.title}` : "A page of thoughts"}>
     <header className="reading-head"><button type="button" className="round" aria-label="Put the page away" onClick={putAway}><DownIcon size={24} /></button>
       <button type="button" className="reading-about" aria-label={`About ${doc.source?.title ?? "my thoughts"}. Change it`} onClick={() => setPicking(true)}><About doc={doc} /></button>
-      <button type="button" className="pill save" disabled={!doc.filled || busy} onClick={async () => { setBusy(true); setProblem(""); try { await finishPage(); } catch (error) { setProblem((error as Error).message || "Please try again."); setBusy(false); } }}>{busy ? "Saving…" : "Done"}</button></header>
+      <button type="button" className="pill save" disabled={!doc.filled || busy || listening} onClick={async () => { setBusy(true); setProblem(""); try { await finishPage(); } catch (error) { setProblem((error as Error).message || "Please try again."); setBusy(false); } }}>{busy ? "Saving…" : "Done"}</button></header>
     {(problem || doc.trouble) && <Trouble>{problem || `Your last words aren’t saved yet. ${doc.trouble} Trying again…`}</Trouble>}
     <div className="reading-page" ref={scroll} onClick={(event) => { if (event.target === event.currentTarget || event.target === event.currentTarget.firstElementChild) end(); }}><div>
       {doc.blocks.map((block) => <div className="block" key={block.id}><div>
-        {isQuote(block) && (block.theirs || !block.photoId ? <blockquote className="theirs"><p><Editable as="mark" label="The source’s words" {...field(block, "theirs")} /></p></blockquote>
+        {isQuote(block) && (block.theirs || !block.photoId ? <blockquote className="theirs"><p><Editable as="mark" label="The source’s words" placeholder={doc.source ? `From ${doc.source.title}` : "Their words"} {...field(block, "theirs")} /></p></blockquote>
           : <PhotoWords id={block.photoId} onRemove={() => doc.remove(block.id)} />)}
         {(!isQuote(block) || block.mine) && <Editable className="mine flat" label="Your note" placeholder={doc.blocks.length === 1 ? "What are you thinking?" : undefined} {...field(block, "mine")} />}
       </div>{block.page && <em>p. {block.page}</em>}</div>)}
     </div></div>
     <div className="tools">
-      {client.can.addPhotos && <button type="button" className="tool" onClick={camera.choose}><CameraIcon />Photo</button>}
+      {takesPhotos(client) && <button type="button" className="tool" onClick={camera.choose}><CameraIcon />Photo</button>}
       <Talk onText={heard} />
+      <button type="button" className="tool" {...stay} aria-pressed={isQuote(current)} disabled={isQuote(current) && (!!current.photoId || !!current.mine.trim())} onClick={quote}><QuoteIcon />Their words</button>
       {typing && <button type="button" className="tool last hide-keys" {...stay} aria-label="Hide the keyboard" onClick={() => (document.activeElement as HTMLElement | null)?.blur()}><KeyboardIcon size={23} /></button>}
     </div>
     {camera.screen}

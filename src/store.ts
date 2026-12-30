@@ -3,8 +3,8 @@ import { TRPCError } from "@trpc/server";
 import type { Context } from "@app-builder/core";
 import { files } from "@app-builder/core/schema";
 import { fetchCover } from "./lookup";
-import { roots } from "./roots";
-import { notes, pagePhotos, sittings, sources, type Kind } from "./schema";
+import { roots, spellings } from "./roots";
+import { drafts, notes, pagePhotos, sittings, sources, type Kind } from "./schema";
 
 /** Everything the app reads and writes, always as the person asking. */
 export interface SourceBrief { id: string; kind: Kind; title: string; author: string; coverId: string | null }
@@ -18,6 +18,8 @@ export interface Entry { id: string; at: string; source: SourceBrief | null; sit
 export const COVERS = 12;
 const now = () => new Date().toISOString();
 const later = (previous: string) => new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
+/** As SQLite's own lower() does it, which leaves letters outside English as they are. */
+const lowered = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 const gone = (what: string) => new TRPCError({ code: "NOT_FOUND", message: `That ${what} is gone.` });
 export const brief = (row: SourceRow): SourceBrief => ({ id: row.id, kind: row.kind, title: row.title, author: row.author, coverId: row.coverId });
 export const note = (row: NoteRow): Note => ({ id: row.id, mine: row.mine, theirs: row.theirs, page: row.page, photoId: row.photoId, notedAt: row.notedAt, updatedAt: row.updatedAt, sourceId: row.sourceId, sittingId: row.sittingId, position: row.position });
@@ -47,7 +49,7 @@ export interface NewSource { id: string; kind: Kind; title: string; author: stri
 export async function addSource(ctx: Context, input: NewSource): Promise<SourceRow> {
   const db = ctx.platform.db, userId = ctx.viewer.id;
   const [known] = await db.select().from(sources).where(and(eq(sources.userId, userId), or(eq(sources.id, input.id),
-    and(eq(sources.kind, input.kind), sql`lower(${sources.title}) = ${input.title.toLowerCase()}`, input.author ? or(eq(sources.author, ""), sql`lower(${sources.author}) = ${input.author.toLowerCase()}`) : undefined))));
+    and(eq(sources.kind, input.kind), sql`lower(${sources.title}) = ${lowered(input.title)}`, input.author ? or(eq(sources.author, ""), sql`lower(${sources.author}) = ${lowered(input.author)}`) : undefined))));
   if (known) return known;
   const at = now();
   await db.insert(sources).values({ id: input.id, userId, kind: input.kind, title: input.title, author: input.author, url: input.url ?? null, coverId: null, finishedAt: input.finished ? input.usedAt ?? at : null, usedAt: input.usedAt ?? at, createdAt: at, updatedAt: at }).onConflictDoNothing();
@@ -109,8 +111,11 @@ export async function deleteSource(ctx: Context, id: string, expectedNotes: numb
   const own = await db.select({ photoId: notes.photoId }).from(notes).where(and(eq(notes.sourceId, id), eq(notes.userId, ctx.viewer.id)));
   // They agreed to delete a number of notes. More have come since, so ask again.
   if (own.length !== expectedNotes) throw new TRPCError({ code: "CONFLICT", message: `It has ${own.length} ${own.length === 1 ? "note" : "notes"} now. Check before deleting it.` });
+  const pages = db.select({ id: sittings.id }).from(sittings).where(and(eq(sittings.sourceId, id), eq(sittings.userId, ctx.viewer.id)));
   await db.batch([
     db.delete(notes).where(and(eq(notes.sourceId, id), eq(notes.userId, ctx.viewer.id))),
+    // One written on its page and then moved to something else stays, on its own.
+    db.update(notes).set({ sittingId: null, position: 0 }).where(and(inArray(notes.sittingId, pages), eq(notes.userId, ctx.viewer.id))),
     db.delete(sittings).where(and(eq(sittings.sourceId, id), eq(sittings.userId, ctx.viewer.id))),
     db.delete(sources).where(and(eq(sources.id, id), eq(sources.userId, ctx.viewer.id))),
   ]);
@@ -125,13 +130,14 @@ const plain = (value: SQL | typeof notes.mine) => sql`replace(replace(replace(lo
 export function matching(query: string): SQL | undefined {
   const words = roots(query);
   const all = plain(sql`${notes.mine} || ' ' || ${notes.theirs} || ' ' || coalesce(${sources.title}, '') || ' ' || coalesce(${sources.author}, '')`);
-  return words.length ? and(...words.map((word) => sql`instr(${all}, ${word}) > 0`)) : undefined;
+  return words.length ? and(...words.map((word) => has(all, word))) : undefined;
 }
-export interface NoteSearch { query?: string; sourceId?: string; sourceless?: boolean; kind?: Kind; since?: string; until?: string; ids?: string[]; limit: number }
+const has = (text: SQL, word: string) => or(...spellings(word).map((spelling) => sql`instr(${text}, ${spelling}) > 0`));
+export interface NoteSearch { query?: string; sourceId?: string; sourceless?: boolean; kind?: Kind; since?: string; until?: string; ids?: string[]; /** Also ones that are only a photo so far. */ unread?: boolean; limit: number }
 export async function findNotes(ctx: Context, search: NoteSearch): Promise<{ notes: (Note & { source: SourceBrief | null })[]; more: boolean }> {
   const rows = await ctx.platform.db.select({ note: notes, source: sources }).from(notes).leftJoin(sources, eq(sources.id, notes.sourceId)).where(and(
     eq(notes.userId, ctx.viewer.id),
-    or(sql`${notes.mine} <> ''`, sql`${notes.theirs} <> ''`),
+    search.unread ? undefined : or(sql`${notes.mine} <> ''`, sql`${notes.theirs} <> ''`),
     search.ids ? inArray(notes.id, search.ids) : undefined,
     search.sourceId ? eq(notes.sourceId, search.sourceId) : undefined,
     search.sourceless ? isNull(notes.sourceId) : undefined,
@@ -146,7 +152,7 @@ export async function findSources(ctx: Context, search: { query?: string; kind?:
   const words = roots(search.query ?? "");
   const rows = await ctx.platform.db.select({ source: sources, notes: count(notes.id) }).from(sources).leftJoin(notes, eq(notes.sourceId, sources.id)).where(and(
     eq(sources.userId, ctx.viewer.id), search.kind ? eq(sources.kind, search.kind) : undefined,
-    ...words.map((word) => sql`instr(${plain(sql`${sources.title} || ' ' || ${sources.author}`)}, ${word}) > 0`),
+    ...words.map((word) => has(plain(sql`${sources.title} || ' ' || ${sources.author}`), word)),
   )).groupBy(sources.id).orderBy(desc(sources.usedAt)).limit(search.limit);
   return rows.map((row) => ({ ...brief(row.source), url: row.source.url, finishedAt: row.source.finishedAt, usedAt: row.source.usedAt, updatedAt: row.source.updatedAt, notes: row.notes }));
 }
@@ -163,7 +169,9 @@ export async function addNote(ctx: Context, input: NewNote): Promise<Note> {
   const db = ctx.platform.db, userId = ctx.viewer.id, at = now();
   const [known] = await db.select().from(notes).where(eq(notes.id, input.id));
   if (known) {
-    if (known.userId !== userId) throw new TRPCError({ code: "CONFLICT", message: "Choose a new record ID." });
+    // Sent again, it's the same note, with whatever was changed since. Other words need an id of their own.
+    const same = known.mine === input.mine.trim() && (known.theirs === input.theirs.trim() || (!!known.photoId && !input.theirs.trim()));
+    if (known.userId !== userId || (!same && known.updatedAt === known.createdAt)) throw new TRPCError({ code: "CONFLICT", message: "Another note has this ID. Choose a new one." });
     return note(known);
   }
   if (input.sourceId) await ownSource(ctx, input.sourceId);
@@ -176,11 +184,17 @@ export async function addNote(ctx: Context, input: NewNote): Promise<Note> {
   if (!saved) throw new TRPCError({ code: "CONFLICT", message: "Choose a new record ID." });
   return note(saved);
 }
-export async function changeNote(ctx: Context, id: string, expectedUpdatedAt: string, changes: { mine?: string; theirs?: string; page?: string | null; sourceId?: string | null }) {
+export async function changeNote(ctx: Context, id: string, expectedUpdatedAt: string, changes: { mine?: string; theirs?: string; page?: string | null; sourceId?: string | null; photoId?: null }) {
+  const db = ctx.platform.db;
   if (changes.sourceId) await ownSource(ctx, changes.sourceId);
-  const [updated] = await ctx.platform.db.update(notes).set({ ...changes, updatedAt: later(expectedUpdatedAt) })
+  const [was] = await db.select().from(notes).where(and(eq(notes.id, id), eq(notes.userId, ctx.viewer.id)));
+  // About something else now, it leaves the page it was written on.
+  const moved = !!was?.sittingId && changes.sourceId !== undefined && changes.sourceId !== was.sourceId;
+  const [updated] = await db.update(notes).set({ ...changes, ...(moved ? { sittingId: null, position: 0 } : {}), updatedAt: later(expectedUpdatedAt) })
     .where(and(eq(notes.id, id), eq(notes.userId, ctx.viewer.id), eq(notes.updatedAt, expectedUpdatedAt))).returning();
   if (!updated) throw new TRPCError({ code: "CONFLICT", message: "This note changed somewhere else. Open it again before saving." });
+  if (moved) await dropEmpty(ctx, was.sittingId!);
+  if (changes.photoId === null) await removePhotos(ctx, [was.photoId]);
   return note(updated);
 }
 export async function deleteNote(ctx: Context, id: string) {
@@ -189,6 +203,47 @@ export async function deleteNote(ctx: Context, id: string) {
   if (!row) return;
   await removePhotos(ctx, [row.photoId]);
   if (row.sittingId) await dropEmpty(ctx, row.sittingId);
+}
+
+// Notes still being written
+
+export interface DraftWords { id: string; sourceId: string | null; mine: string; theirs: string; quoting: boolean; page: string | null; photoId: string | null; savedAt: string | null }
+/** One as the screens get it back: the note it changes when there is one, and whether that note has changed since. */
+export interface KeptDraft extends Omit<DraftWords, "sourceId"> { source: SourceBrief | null; was: Note | null; changed: boolean }
+/**
+ * Keep what's written so far. A new note that's in the notes already isn't half written any more, so
+ * it's answered with the note: a keep can arrive after the save it was sent before.
+ */
+export async function saveDraft(ctx: Context, input: DraftWords & { changing: boolean }): Promise<{ note: Note | null }> {
+  const db = ctx.platform.db, userId = ctx.viewer.id, at = now(), { changing, ...words } = input;
+  const [known] = await db.select().from(notes).where(and(eq(notes.id, input.id), eq(notes.userId, userId)));
+  if (known && !changing) { await dropDraft(ctx, input.id); return { note: note(known) }; }
+  const [old] = await db.select().from(drafts).where(eq(drafts.id, input.id));
+  if (old && old.userId !== userId) throw new TRPCError({ code: "CONFLICT", message: "Choose a new record ID." });
+  const next = { ...words, noteUpdatedAt: known ? old?.noteUpdatedAt ?? known.updatedAt : null, updatedAt: at };
+  await db.insert(drafts).values({ ...next, userId, createdAt: at }).onConflictDoUpdate({ target: drafts.id, set: next, setWhere: eq(drafts.userId, userId) });
+  return { note: null };
+}
+export async function dropDraft(ctx: Context, id: string) {
+  await ctx.platform.db.delete(drafts).where(and(eq(drafts.id, id), eq(drafts.userId, ctx.viewer.id)));
+}
+export async function readDrafts(ctx: Context): Promise<KeptDraft[]> {
+  const db = ctx.platform.db, userId = ctx.viewer.id;
+  const rows = await db.select().from(drafts).where(eq(drafts.userId, userId)).orderBy(desc(drafts.updatedAt)).limit(30);
+  const known = new Map((rows.length ? await db.select().from(notes).where(and(eq(notes.userId, userId), inArray(notes.id, rows.map((row) => row.id)))) : []).map((row) => [row.id, row]));
+  const about = await briefs(ctx, rows.map((row) => row.sourceId));
+  const found: KeptDraft[] = [];
+  for (const row of rows) {
+    const was = known.get(row.id), source = about.get(row.sourceId ?? "") ?? null;
+    // Saved, and nothing written since.
+    if (was && was.mine === row.mine.trim() && (was.theirs === row.theirs.trim() || (!!was.photoId && !row.theirs.trim())) && was.sourceId === (source?.id ?? null) && was.photoId === row.photoId) { await dropDraft(ctx, row.id); continue; }
+    found.push({
+      id: row.id, mine: row.mine, theirs: row.theirs, quoting: row.quoting, page: row.page, photoId: row.photoId, savedAt: was ? null : row.savedAt, source, was: was ? note(was) : null,
+      // The words of its photo arriving isn't someone's change.
+      changed: !!was && was.updatedAt !== row.noteUpdatedAt && !(was.photoId && !row.theirs.trim()),
+    });
+  }
+  return found;
 }
 
 // The full page
@@ -212,19 +267,21 @@ export async function savePage(ctx: Context, input: { id: string; sourceId: stri
   const db = ctx.platform.db, userId = ctx.viewer.id, at = now();
   let [page] = await db.select().from(sittings).where(eq(sittings.id, input.id));
   if (page && page.userId !== userId) throw new TRPCError({ code: "CONFLICT", message: "Choose a new record ID." });
-  if (input.sourceId) await ownSource(ctx, input.sourceId);
+  // Their words outlast what they're about, which may have been deleted on another device.
+  const [about] = input.sourceId ? await db.select({ id: sources.id }).from(sources).where(and(eq(sources.id, input.sourceId), eq(sources.userId, userId))) : [];
+  const sourceId = about?.id ?? null;
   if (!page) {
-    await db.insert(sittings).values({ id: input.id, userId, sourceId: input.sourceId, startedAt: at, activeAt: at, endedAt: null, seconds: 0, createdAt: at, updatedAt: at }).onConflictDoNothing();
+    await db.insert(sittings).values({ id: input.id, userId, sourceId, startedAt: at, activeAt: at, endedAt: null, seconds: 0, createdAt: at, updatedAt: at }).onConflictDoNothing();
     [page] = await db.select().from(sittings).where(ownSitting(ctx, input.id));
     await endPages(ctx, input.id);
   } else {
     // They changed what they're reading.
-    if (page.sourceId !== input.sourceId) {
+    if (page.sourceId !== sourceId) {
       await db.batch([
-        db.update(sittings).set({ sourceId: input.sourceId }).where(ownSitting(ctx, input.id)),
-        db.update(notes).set({ sourceId: input.sourceId }).where(and(eq(notes.sittingId, input.id), eq(notes.userId, userId))),
+        db.update(sittings).set({ sourceId }).where(ownSitting(ctx, input.id)),
+        db.update(notes).set({ sourceId }).where(and(eq(notes.sittingId, input.id), eq(notes.userId, userId))),
       ]);
-      page = { ...page, sourceId: input.sourceId };
+      page = { ...page, sourceId };
     }
     const gap = Date.now() - Date.parse(page.activeAt);
     await db.update(sittings).set({ activeAt: at, updatedAt: at, seconds: page.seconds + (gap > 0 && gap <= BREAK_MS ? Math.round(gap / 1000) : 0) }).where(ownSitting(ctx, input.id));
@@ -232,8 +289,9 @@ export async function savePage(ctx: Context, input: { id: string; sourceId: stri
   const known = new Map((input.blocks.length ? await db.select().from(notes).where(inArray(notes.id, input.blocks.map((block) => block.id))) : []).map((row) => [row.id, row]));
   for (const block of input.blocks) {
     const row = known.get(block.id);
-    if (row && (row.userId !== userId || row.sittingId !== input.id)) throw new TRPCError({ code: "CONFLICT", message: "Choose a new record ID." });
-    const words = { mine: block.mine.trim(), theirs: block.theirs.trim(), position: block.position };
+    if (row && row.userId !== userId) throw new TRPCError({ code: "CONFLICT", message: "Choose a new record ID." });
+    // One that has left this page since keeps its new place, and what they wrote here.
+    const words = { mine: block.mine.trim(), theirs: block.theirs.trim(), position: row && row.sittingId !== input.id ? row.position : block.position };
     if (row) {
       // A photo's words may have arrived here first.
       if (row.photoId && !words.theirs) words.theirs = row.theirs;

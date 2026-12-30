@@ -1,6 +1,6 @@
 {
   "name": "learning",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.30.1",
@@ -12,7 +12,7 @@
     "db:migrate": "app-builder db migrate",
     "deploy": "app-builder deploy cloudflare",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test tests/app.test.ts tests/words.test.ts",
+    "test": "node --import tsx --test tests/app.test.ts tests/drafts.test.ts tests/words.test.ts",
     "import:ri-notes": "node --import tsx scripts/import-ri-notes.ts",
     "service:install": "app-builder serve --install",
     "change": "app-builder change",

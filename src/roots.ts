@@ -15,3 +15,13 @@ export function roots(query: string): string[] {
     return ending ? word.slice(0, -ending.length) : word;
   });
 }
+
+/**
+ * A lowercase word as it may be written where only English letters are lowercased (SQLite's lower()):
+ * as it is, starting with a capital, and all in capitals. "привычки" finds "Привычки" and "ПРИВЫЧКИ".
+ */
+export function spellings(word: string): string[] {
+  const raised = (letter: string) => { const capital = letter.toUpperCase(); return letter > "\u007f" && capital.length === letter.length ? capital : letter; };
+  const [first = "", ...rest] = word;
+  return [...new Set([word, raised(first) + rest.join(""), [first, ...rest].map(raised).join("")])];
+}

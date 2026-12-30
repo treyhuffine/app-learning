@@ -1,38 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
-import { createApp, openToolName } from "@app-builder/core";
-import { createTestConnection, openNodePlatform } from "@app-builder/core/node";
-import { application } from "../src/app";
-import type { Entry, Note } from "../src/store";
+import { openToolName } from "@app-builder/core";
+import type { Entry, KeptDraft, Note } from "../src/store";
+import { learning, open, origin } from "./open-app";
 
-const origin = "http://127.0.0.1:4310";
-// Assistants are only offered the screens once there's a built one to draw.
-const learning = { ...application, viewHTML: "<!doctype html><html><body>view</body></html>" };
-/** The app on a data folder of its own, and what its screens and an assistant would call. */
-async function open(work: (app: { run<T = never>(name: string, input?: unknown): Promise<T>; refuse(name: string, input?: unknown): Promise<string>; mcp(method: string, params: unknown): Promise<Record<string, never>>; platform: Awaited<ReturnType<typeof openNodePlatform>>["platform"]; request: ReturnType<typeof createApp>["request"] }) => Promise<void>) {
-  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "learning-test-"));
-  const opened = await openNodePlatform(learning, { dataDir, localOwner: true, baseURL: origin });
-  try {
-    const app = createApp(learning, () => opened.platform);
-    const send = async (name: string, input: unknown = {}) => {
-      const response = await app.request(`${origin}/api/trpc/run`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name, input }) });
-      return { status: response.status, body: await response.json() as { result?: { data: unknown }; error?: { json?: { message: string }; message?: string } } };
-    };
-    const { accessToken } = await createTestConnection(opened.platform);
-    await work({
-      platform: opened.platform, request: app.request.bind(app) as never,
-      async run<T>(name: string, input?: unknown) { const { status, body } = await send(name, input); assert.equal(status, 200, JSON.stringify(body)); return body.result!.data as T; },
-      async refuse(name, input) { const { status, body } = await send(name, input); assert.notEqual(status, 200); return body.error?.json?.message ?? body.error?.message ?? ""; },
-      async mcp(method, params) {
-        const response = await app.request(`${origin}/mcp`, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: "Bearer " + accessToken }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
-        return (await response.json() as { result: Record<string, never> }).result;
-      },
-    });
-  } finally { opened.close(); await fs.rm(dataDir, { recursive: true, force: true }); }
-}
 const uuid = () => crypto.randomUUID();
 const looking = { kind: "book", title: "The Practice of Looking", author: "Ada Example" };
 type Page = { sitting: { id: string; open: boolean; minutes: number | null }; notes: Note[] } | null;
@@ -138,4 +109,89 @@ test("a photo's record can come before or after its note, and without Ri it says
   assert.equal((await request(`${origin}/api/files/${photo}`)).status, 200);
   await run("delete_note", { id: note });
   assert.equal((await request(`${origin}/api/files/${photo}`)).status, 404, "a deleted note's photo goes with it");
+}));
+
+test("a note's own ID can't be used for other words, and sending it again changes nothing", () => open(async ({ run, refuse }) => {
+  const id = uuid();
+  await run("save_note", { id, mine: "First words" });
+  assert.equal((await run<Note>("save_note", { id, mine: "First words " })).mine, "First words");
+  // Two notes given one ID by mistake: neither is lost without a word.
+  assert.match(await refuse("save_note", { id, mine: "Something else entirely" }), /another note has this id/i);
+  const [note] = (await run<{ notes: Note[] }>("list_notes", { ids: [id] })).notes;
+  await run("update_note", { id, expectedUpdatedAt: note.updatedAt, mine: "First words, better" });
+  assert.equal((await run<Note>("save_note", { id, mine: "First words" })).mine, "First words, better", "a late repeat leaves what was changed since");
+}));
+
+test("what's half written is kept, and never brings back a note that's saved", () => open(async ({ run }) => {
+  const id = uuid(), source = await run<{ id: string }>("save_source", { id: uuid(), ...looking });
+  const draft = { id, changing: false, sourceId: source.id, mine: "Half a thou", theirs: "", quoting: false, page: null, photoId: null, savedAt: null };
+  await run("save_draft", draft);
+  await run("save_draft", { ...draft, mine: "Half a thought " });
+  const [kept, ...rest] = await run<KeptDraft[]>("read_drafts");
+  assert.deepEqual([rest.length, kept.mine, kept.source?.title, kept.was], [0, "Half a thought ", looking.title, null]);
+  assert.equal((await run<Timeline>("list_timeline")).entries.length, 0, "it isn't a note yet");
+  await run("save_note", { id, mine: "Half a thought", sourceId: source.id });
+  // The last keep arrives after the save.
+  assert.equal((await run<{ note: Note }>("save_draft", { ...draft, mine: "Half a thought" })).note.id, id);
+  assert.deepEqual(await run("read_drafts"), []);
+  // Changes to it are kept against the note as it was, and say so when it has changed since.
+  await run("save_draft", { ...draft, changing: true, mine: "A whole thought" });
+  assert.deepEqual((await run<KeptDraft[]>("read_drafts")).map((item) => [item.mine, item.was?.mine, item.changed]), [["A whole thought", "Half a thought", false]]);
+  await run("update_note", { id, expectedUpdatedAt: (await run<KeptDraft[]>("read_drafts"))[0].was!.updatedAt, mine: "Changed by another device" });
+  assert.deepEqual((await run<KeptDraft[]>("read_drafts")).map((item) => [item.mine, item.was?.mine, item.changed]), [["A whole thought", "Changed by another device", true]]);
+  await run("drop_draft", { id });
+  assert.deepEqual(await run("read_drafts"), []);
+  // What it was about can go first. The words don't.
+  await run("save_draft", { ...draft, id: uuid() });
+  await run("delete_source", { id: source.id, notes: 1 });
+  assert.deepEqual((await run<KeptDraft[]>("read_drafts")).map((item) => [item.mine, item.source]), [["Half a thou", null]]);
+}));
+
+test("a note moved to another book leaves its page, and either book can go", () => open(async ({ run }) => {
+  const one = await run<{ id: string }>("save_source", { id: uuid(), ...looking }), two = await run<{ id: string }>("save_source", { id: uuid(), ...looking, title: "Another Book" });
+  const page = uuid(), moving = uuid(), staying = uuid();
+  await run("save_page", { id: page, sourceId: one.id, blocks: [{ id: moving, mine: "Really about the other", position: 1 }, { id: staying, mine: "About this one", position: 2 }] });
+  const [note] = (await run<{ notes: Note[] }>("list_notes", { ids: [moving] })).notes;
+  const moved = await run<Note>("update_note", { id: moving, expectedUpdatedAt: note.updatedAt, sourceId: two.id });
+  assert.deepEqual([moved.sittingId, moved.sourceId], [null, two.id]);
+  assert.deepEqual((await run<Page>("read_page"))?.notes.map((item) => item.id), [staying]);
+  // Written on from a device where it's still on the page, it keeps its new place and the new words.
+  await run("save_page", { id: page, sourceId: one.id, blocks: [{ id: moving, mine: "Really about the other, and more", position: 1 }] });
+  assert.deepEqual((await run<{ notes: Note[] }>("list_notes", { ids: [moving] })).notes.map((item) => [item.mine, item.sourceId, item.sittingId]), [["Really about the other, and more", two.id, null]]);
+  await run("delete_source", { id: one.id, notes: 1 });
+  assert.deepEqual((await run<Timeline>("list_timeline")).entries.map((entry) => entry.notes.map((item) => item.id)), [[moving]]);
+  // The page was still open somewhere. What's written there next is kept, as a thought of their own.
+  const late = uuid();
+  await run("save_page", { id: page, sourceId: one.id, blocks: [{ id: late, mine: "Written after", position: 3 }] });
+  assert.equal((await run<{ notes: Note[] }>("list_notes", { ids: [late] })).notes[0].sourceId, null);
+}));
+
+test("a note that left its page before this version doesn't stop its old book from being deleted", () => open(async ({ run, platform }) => {
+  const one = await run<{ id: string }>("save_source", { id: uuid(), ...looking }), two = await run<{ id: string }>("save_source", { id: uuid(), ...looking, title: "Another Book" });
+  const page = uuid(), id = uuid();
+  await run("save_page", { id: page, sourceId: one.id, blocks: [{ id, mine: "Moved long ago", position: 1 }] });
+  await platform.driver.query({ sql: "UPDATE notes SET source_id=? WHERE id=?", params: [two.id, id], method: "run" });
+  await run("delete_source", { id: one.id, notes: 0 });
+  assert.equal((await run<{ notes: Note[] }>("list_notes", { ids: [id] })).notes[0].sittingId, null);
+}));
+
+test("search finds a word in any language, however it's capitalized", () => open(async ({ run }) => {
+  await run("save_note", { id: uuid(), mine: "Привычки сильнее нас" });
+  await run("save_note", { id: uuid(), mine: "ÉCOLE du regard, à Paris" });
+  await run("save_source", { id: uuid(), kind: "book", title: "Новые привычки", author: "Анна Пример" });
+  for (const query of ["привычки", "Привычки", "ПРИВЫЧКИ", "école", "ÉCOLE", "École paris"]) assert.equal((await run<{ notes: Note[] }>("list_notes", { query })).notes.length, 1, query);
+  assert.equal((await run<unknown[]>("list_sources", { query: "анна" })).length, 1);
+  await run("save_source", { id: uuid(), kind: "book", title: "Новые привычки", author: "Анна Пример" });
+  assert.equal((await run<unknown[]>("list_sources")).length, 1, "the same book, not a second one");
+}));
+
+test("a photo taken off a saved note goes for good", () => open(async ({ run, request }) => {
+  const photo = uuid(), id = uuid();
+  await run("add_page_photo", { id: photo });
+  const form = new FormData();
+  form.set("id", photo); form.set("parentId", photo); form.set("file", new File([Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="), (letter) => letter.charCodeAt(0))], "page.png", { type: "image/png" }));
+  await request(`${origin}/api/files`, { method: "POST", body: form, headers: { origin } });
+  const note = await run<Note>("save_note", { id, mine: "With a photo", photoId: photo });
+  assert.equal((await run<Note>("update_note", { id, expectedUpdatedAt: note.updatedAt, photoId: null })).photoId, null);
+  assert.equal((await request(`${origin}/api/files/${photo}`)).status, 404);
 }));

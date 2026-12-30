@@ -6,11 +6,12 @@ import { files } from "@app-builder/core/schema";
 import { appConfig } from "../app.config";
 import { describeLink, findByWords, looksLikeLink, publicLink } from "./lookup";
 import { readPagePhoto } from "./page-photo";
-import { KINDS, notes, pagePhotos, sittings, sources } from "./schema";
-import { COVERS, addNote, addSource, changeNote, changeSource, deleteNote, deleteSource, endPage, findNotes, findSources, importNotes, library, ownPhoto, readCovers, readPage, readSource, removePhotos, savePage, timeline } from "./store";
+import { KINDS, drafts, notes, pagePhotos, sittings, sources } from "./schema";
+import { COVERS, addNote, addSource, changeNote, changeSource, deleteNote, deleteSource, dropDraft, endPage, findNotes, findSources, importNotes, library, ownPhoto, readCovers, readDrafts, readPage, readSource, removePhotos, saveDraft, savePage, timeline } from "./store";
 
 const id = z.string().uuid();
-const words = z.string().max(12000);
+/** A little more than the screens ever send at once (src/room.ts). */
+const words = z.string().max(50_000);
 const page = z.string().trim().max(12).nullable();
 const kind = z.enum(KINDS);
 const brief = z.object({ id: z.string(), kind, title: z.string(), author: z.string(), coverId: z.string().nullable() });
@@ -22,6 +23,7 @@ const note = z.object({
 const noteWithSource = note.extend({ source: brief.nullable() });
 const listed = brief.extend({ url: z.string().nullable(), finishedAt: z.string().nullable(), usedAt: z.string(), updatedAt: z.string(), notes: z.number() });
 const sitting = z.object({ id: z.string(), sourceId: z.string().nullable(), startedAt: z.string(), activeAt: z.string(), open: z.boolean(), minutes: z.number().nullable() });
+const draft = { id, mine: words, theirs: words, quoting: z.boolean(), page, photoId: id.nullable(), savedAt: z.string().datetime().nullable() };
 const openPage = z.object({ sitting, source: brief.nullable(), notes: z.array(note) }).nullable();
 const photo = z.object({ id: z.string(), state: z.enum(["waiting", "reading", "done", "failed"]), words: z.string(), page: z.string().nullable(), error: z.string().nullable(), needsRi: z.boolean() });
 const newSource = {
@@ -90,11 +92,11 @@ export const application: Application = {
   },
   async exportData(ctx) {
     const db = ctx.platform.db, me = ctx.viewer.id;
-    const [allNotes, allSources, allSittings, photos] = await Promise.all([
+    const [allNotes, allSources, allSittings, allDrafts, photos] = await Promise.all([
       db.select().from(notes).where(eq(notes.userId, me)).orderBy(desc(notes.notedAt)), db.select().from(sources).where(eq(sources.userId, me)),
-      db.select().from(sittings).where(eq(sittings.userId, me)), db.select({ id: files.id }).from(files).where(eq(files.ownerId, me)),
+      db.select().from(sittings).where(eq(sittings.userId, me)), db.select().from(drafts).where(eq(drafts.userId, me)), db.select({ id: files.id }).from(files).where(eq(files.ownerId, me)),
     ]);
-    return { records: { notes: allNotes, sources: allSources, sittings: allSittings }, fileIds: photos.map((item) => item.id) };
+    return { records: { notes: allNotes, sources: allSources, sittings: allSittings, unsaved: allDrafts }, fileIds: photos.map((item) => item.id) };
   },
   migrations: [{
     id: "app-0001",
@@ -123,6 +125,14 @@ export const application: Application = {
       CREATE INDEX notes_source_idx ON notes(source_id, noted_at);
       -- statement-breakpoint
       CREATE INDEX notes_sitting_idx ON notes(sitting_id, position);`,
+  }, {
+    // Notes still being written.
+    id: "app-0002",
+    sql: `CREATE TABLE drafts (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), note_updated_at TEXT, source_id TEXT, mine TEXT NOT NULL, theirs TEXT NOT NULL,
+      quoting INTEGER NOT NULL, page TEXT, photo_id TEXT, saved_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      -- statement-breakpoint
+      CREATE INDEX drafts_user_idx ON drafts(user_id, updated_at);`,
   }],
   actions: [
     defineAction({
@@ -134,7 +144,7 @@ export const application: Application = {
         since: z.string().datetime().optional(), until: z.string().datetime().optional(), limit: z.number().int().min(1).max(100).default(30),
       }),
       output: z.object({ notes: z.array(noteWithSource), more: z.boolean() }), effect: "read", retry: "safe", audience: [...both],
-      handler: findNotes,
+      handler: (ctx, input) => findNotes(ctx, { ...input, unread: !!input.ids }),
     }),
     defineAction({
       name: "list_sources", title: "Books and other sources", description: "List what the person has notes from: books, podcast episodes, articles, videos and AI chats, the most recently used first.",
@@ -164,7 +174,7 @@ export const application: Application = {
     }),
     defineAction({
       name: "update_note", title: "Change a note", description: "Change a note's words, page or source. Only the fields you send change. Use its current updatedAt. Change the person's own words only when they ask.",
-      input: z.object({ id, expectedUpdatedAt: z.string().datetime(), mine: words.optional(), theirs: words.optional(), page: page.optional(), sourceId: id.nullable().optional() }),
+      input: z.object({ id, expectedUpdatedAt: z.string().datetime(), mine: words.optional(), theirs: words.optional(), page: page.optional(), sourceId: id.nullable().optional(), photoId: z.null().optional().describe("Leave out. The app's own screens use it to remove a photo.") }),
       output: note, effect: "write", retry: "unsafe", audience: [...both],
       handler: (ctx, { id, expectedUpdatedAt, ...changes }) => changeNote(ctx, id, expectedUpdatedAt, changes),
     }),
@@ -217,6 +227,18 @@ export const application: Application = {
     defineAction({
       name: "delete_note", title: "Delete a note", description: "Delete one note, and its photo.", ...screens, effect: "delete",
       input: z.object({ id }), output: z.object({ id: z.string() }), handler: async (ctx, input) => { await deleteNote(ctx, input.id); return input; },
+    }),
+    defineAction({
+      name: "read_drafts", title: "Notes being written", description: "What the person has written and not saved yet.", ...screens, effect: "read",
+      input: z.object({}), output: z.array(z.object({ ...draft, source: brief.nullable(), was: note.nullable(), changed: z.boolean() })), handler: (ctx) => readDrafts(ctx),
+    }),
+    defineAction({
+      name: "save_draft", title: "Keep what's written", description: "Keep a note as the person writes it, before they save it. Answers with the note when it's saved already.", ...screens, effect: "write",
+      input: z.object({ ...draft, sourceId: id.nullable(), changing: z.boolean().describe("Whether it changes a note they have.") }), output: z.object({ note: note.nullable() }), handler: saveDraft,
+    }),
+    defineAction({
+      name: "drop_draft", title: "Forget what's written", description: "Forget a note that was being written, once it's saved or thrown away.", ...screens, effect: "delete",
+      input: z.object({ id }), output: z.object({ id: z.string() }), handler: async (ctx, input) => { await dropDraft(ctx, input.id); return input; },
     }),
     defineAction({
       name: "read_page", title: "Open the page", description: "The full page that's open, or one by id.", ...screens, effect: "read",

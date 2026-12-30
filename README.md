@@ -3,7 +3,8 @@
 A private place to keep what you learn from books, podcasts, articles, videos and AI chats, and to find it again.
 
 - **Note**, bottom right on every screen, opens a blank note already set to the book you're on. Type, talk, or take a photo of a page and draw over the words you want.
-- **Full page** is for an hour of reading: a blank page where Return starts the next note and everything saves as you type. Put it away and come back to it.
+- **Full page** is for an hour of reading: a blank page where Return starts the next note and everything saves as you type. Their words marks a line as the source's own. Put it away and come back to it.
+- **Half-written notes are kept.** Close the app mid-sentence and Note opens it again where you left off. If a note can't be saved it waits at the top of the Timeline, marked as not saved, and is sent again.
 - **Timeline** is everything, newest first. A long read counts as one entry.
 - **Library** is what you're in the middle of and everything you've kept, by book, show or kind.
 - A source's own words are in a serif face with yellow behind them. Your words are plain. The two are stored apart, and nothing guesses which is which.
@@ -17,7 +18,7 @@ Talk and reading photos use Ri, so they need Ri connected. Everything else works
 Your notes stay in this app's data folder. It reaches out for three things:
 
 - **Looking up a title.** When you name a book or an episode, those words go to Apple's public book and podcast search, which also gives the cover. No account is used.
-- **Links.** A link you add is opened once, to get its title.
+- **Links.** When you paste a link to say what a note is about, it's opened once to get its title, before you add it.
 - **Photos.** Ri reads a photo of a page with your own model, once you've allowed it in Ri. The photo goes to that model.
 
 ## Try it
@@ -50,7 +51,7 @@ To use it for real on this computer, commit and install it as a service with `pn
 | `pnpm dev` | SSR Node server with Vite middleware, on loopback |
 | `pnpm build` | Web, Node, Worker, MCP view, action contract and migrations |
 | `pnpm start` | Production Node server |
-| `pnpm test` | What the app saves and answers, the page that saves as you type, and the copy from Ri |
+| `pnpm test` | What the app saves and answers, half-written notes, the page that saves as you type, and the copy from Ri |
 | `pnpm import:ri-notes` | Copy in notes kept in Ri (above) |
 | `pnpm typecheck` | App and core public types |
 | `pnpm exec app-builder db migrate` | Apply immutable migrations while the server is stopped |

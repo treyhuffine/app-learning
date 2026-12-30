@@ -1,11 +1,12 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { PendingSaves, useAppClient } from "@app-builder/core/react";
 import { count, dayOf, useHere } from "./dates";
-import { useDesk } from "./desk";
+import { useDesk, useDrafts } from "./desk";
+import { written } from "./drafts";
 import { ChevronIcon, GearIcon } from "./icons";
 import { NoteForm } from "./note-form";
-import { NoteRow } from "./note-row";
+import { NoteRow, NotSaved, onTheirWay } from "./note-row";
 import { Cover, Trouble, Words } from "./parts";
 import { Search } from "./search";
 import type { Entry } from "./store";
@@ -15,13 +16,13 @@ type Slice = { entries: Entry[]; next: string | null };
 
 /** Everything they've learned, newest first. */
 export function Timeline() {
-  const client = useAppClient(), here = useHere(), { fresh } = useDesk();
+  const client = useAppClient(), here = useHere(), drafts = useDrafts();
   const { data, error, loading, refresh } = useKept<Slice>("list_timeline");
   const [older, setOlder] = useState<Slice[]>([]);
   const [busy, setBusy] = useState(false), [problem, setProblem] = useState("");
   useEffect(() => client.setSection({ title: "Timeline", path: "/" }), [client.setSection]);
   const known = new Set((data?.entries ?? []).map((entry) => entry.id));
-  const waiting: Entry[] = fresh.filter((note) => !known.has(note.id)).map((note) => ({ id: note.id, at: note.notedAt, source: note.source, sitting: null, notes: [note], more: 0 }));
+  const waiting: Entry[] = onTheirWay(drafts).filter((note) => !known.has(note.id)).map((note) => ({ id: note.id, at: note.notedAt, source: note.source, sitting: null, notes: [note], more: 0 }));
   // A new first slice can push an entry into the second, so each shows once.
   const shown = new Set<string>();
   const entries = [...waiting, ...(data?.entries ?? []), ...older.flatMap((slice) => slice.entries)].filter((entry) => !shown.has(entry.id) && shown.add(entry.id));
@@ -53,6 +54,7 @@ export function Timeline() {
       <Composer />
       <div className="slow"><PendingSaves /></div>
       {error && !data && <Trouble retry={() => void refresh()}>{error}</Trouble>}
+      {here && <NotSaved />}
       {here && entries.map((entry) => { const on = dayOf(entry.at), first = on !== day; day = on; return <React.Fragment key={entry.id}>{first && <h2 className="day">{on}</h2>}<TimelineEntry entry={entry} /></React.Fragment>; })}
       {here && !loading && !error && !entries.length && <Start />}
       {problem && <Trouble retry={() => void more()}>{problem}</Trouble>}
@@ -90,13 +92,11 @@ function Inner({ note }: { note: Entry["notes"][number] }) {
   const { editNote } = useDesk();
   return <div className="inner" onClick={(event) => { if (!(event.target as HTMLElement).closest("button") && !getSelection()?.toString()) editNote({ ...note, source: null }); }}><Words note={note} source={null} /><button type="button" className="unseen" onClick={() => editNote({ ...note, source: null })}>Open this note</button></div>;
 }
-/** On a computer there's room to write right here. A phone has the Note button. */
+/** On a computer there's room to write right here. A phone has the Note button. Both write in the same note. */
 function Composer() {
-  const { newDraft, library, resting } = useDesk(), here = useHere();
-  const [start, setStart] = useState(() => resting.current ?? newDraft());
-  const [turn, setTurn] = useState(0);
-  // What it's about waits for the library, once.
-  useEffect(() => { if (library && !resting.current) { setStart(newDraft()); setTurn((now) => now + 1); } }, [!library]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (!here) return <div className="composer" />;
-  return <div className="composer"><NoteForm key={turn} inline start={start} onDraft={(draft) => { resting.current = draft.mine.trim() || draft.theirs.trim() || draft.photoId ? draft : null; }} onSaved={() => { resting.current = null; setStart(newDraft()); setTurn((now) => now + 1); }} /></div>;
+  const { about } = useDesk(), drafts = useDrafts(), here = useHere();
+  const on = drafts.current, blank = !on || (!written(on) && !on.chosen && on.source?.id !== about?.id);
+  // A new one once the last is saved. What it's about follows what they're in the middle of, until they write or choose.
+  useLayoutEffect(() => { if (here && blank) drafts.begin(about); }, [here, blank, about, drafts, on?.id]);
+  return <div className="composer">{here && on && <NoteForm key={on.id} inline id={on.id} />}</div>;
 }

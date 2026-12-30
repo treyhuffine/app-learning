@@ -137,10 +137,14 @@ export const joined = (before: string, after: string) => before.trimEnd() ? befo
 
 /** Keeps the keyboard up: pressing it never takes the cursor out of the words. */
 export const stay = { onPointerDown: (event: React.PointerEvent) => event.preventDefault(), onMouseDown: (event: React.MouseEvent) => event.preventDefault() };
+/**
+ * Whether a photo can be taken here. Reading one takes Ri, and a Ri from before it could read photos
+ * for apps still says it passes photos on. Listening came in the same version, so that tells them apart.
+ */
+export const takesPhotos = (client: Pick<ReturnType<typeof useAppClient>, "can" | "embedded">) => client.can.addPhotos && (!client.embedded || client.can.dictate);
 /** Talk instead of typing. The host listens, so it's only where one can. */
 export function Talk({ onText, className = "tool" }: { onText(text: string): void; className?: string }) {
-  const client = useAppClient(), { say } = useDesk();
-  const [listening, setListening] = useState(false);
+  const client = useAppClient(), { say, listening, setListening } = useDesk();
   if (!client.can.dictate) return null;
   return <button type="button" className={className} {...stay} aria-pressed={listening} disabled={listening} onClick={async () => {
     setListening(true);

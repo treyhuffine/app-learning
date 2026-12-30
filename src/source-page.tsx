@@ -2,12 +2,12 @@ import React, { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { AskInChat, ExternalLink, Form, Modal, useAppClient } from "@app-builder/core/react";
 import { count, dayOf, inSentence, useHere } from "./dates";
-import { useDesk, type Listed } from "./desk";
+import { useDesk, useDrafts, type Listed } from "./desk";
 import { PenIcon } from "./icons";
 import { KIND } from "./kinds";
 import { KINDS } from "./kind-names";
 import { Back } from "./library";
-import { NoteRow } from "./note-row";
+import { NoteRow, NotSaved, onTheirWay } from "./note-row";
 import { Cover, Menu, Trouble } from "./parts";
 import { Search } from "./search";
 import type { Note, Sitting } from "./store";
@@ -20,7 +20,7 @@ export const Thoughts = () => <Everything id={null} />;
 
 /** Everything kept from one book, episode or article, or their own thoughts: the newest day first, each in the order it was written. */
 function Everything({ id }: { id: string | null }) {
-  const client = useAppClient(), here = useHere(), { page, showPage, startPage, setHere, fresh } = useDesk();
+  const client = useAppClient(), here = useHere(), { page, showPage, startPage, setHere } = useDesk(), drafts = useDrafts();
   const [limit, setLimit] = useState(500);
   const { data, error, loading, refresh } = useKept<Read>("read_source", { id, limit });
   const source = data?.source ?? null, kind = source ? KIND[source.kind] : null;
@@ -29,7 +29,7 @@ function Everything({ id }: { id: string | null }) {
   useEffect(() => { if (!title) return; client.setSection({ title, path: id ? `/sources/${id}` : "/thoughts" }); client.select(id ? { id, title } : null); return () => client.select(null); }, [client.setSection, client.select, id, title]);
   if (error && !data) return <div className="screen"><Back to="/library">Library</Back><Trouble retry={() => void refresh()}>{error}</Trouble></div>;
   const known = new Set(data?.notes.map((note) => note.id));
-  const notes = [...fresh.filter((note) => !known.has(note.id) && note.sourceId === id), ...(data?.notes ?? [])].filter((note) => note.mine || note.theirs || note.photoId);
+  const notes = [...onTheirWay(drafts).filter((note) => !known.has(note.id) && note.sourceId === id), ...(data?.notes ?? [])].filter((note) => note.mine || note.theirs || note.photoId);
   const open = page && (page.source?.id ?? null) === id && page.filled;
   const sat = new Map(data?.sittings.map((sitting) => [sitting.id, sitting]));
   // One stretch of reading stays together, even past midnight.
@@ -48,6 +48,7 @@ function Everything({ id }: { id: string | null }) {
       <div className="source-does">{data && <button type="button" className="pill" onClick={() => open ? showPage() : startPage(source)}>{open ? "Back to your page" : kind?.start ?? "Write"}</button>}
         {source && <SourceMenu source={source} notes={data!.total} />}</div></div></header>
     <Search placeholder={source ? `Search this ${source.kind === "other" ? "one" : source.kind === "chat" ? "chat" : KIND[source.kind].one.toLowerCase()}` : "Search your thoughts"} about={id ?? undefined} sourceless={!id}>
+      {here && <NotSaved about={id} />}
       {here && groups.map((group, index) => <section key={group.key}>{(index === 0 || dayOf(groups[index - 1].at) !== dayOf(group.at) || group.minutes) && <h2 className="day">{dayOf(group.at)}{group.minutes ? `, ${count(group.minutes, "minute")}` : ""}</h2>}
         {group.notes.map((note) => <NoteRow key={note.id} named={false} note={{ ...note, source }} />)}</section>)}
       {here && data && !loading && !notes.length && <p className="none">{id ? "Nothing written yet." : "Thoughts of your own show up here."}</p>}
@@ -57,7 +58,7 @@ function Everything({ id }: { id: string | null }) {
   </div>;
 }
 function SourceMenu({ source, notes }: { source: Omit<Listed, "notes">; notes: number }) {
-  const client = useAppClient(), navigate = useNavigate(), { say } = useDesk();
+  const client = useAppClient(), navigate = useNavigate(), { say, forgetSource } = useDesk();
   const [showing, setShowing] = useState<"edit" | "delete" | null>(null);
   const [busy, setBusy] = useState(false), [problem, setProblem] = useState("");
   const run = async (work: () => Promise<void>) => { setBusy(true); setProblem(""); try { await work(); } catch (error) { setProblem((error as Error).message); say((error as Error).message); } finally { setBusy(false); } };
@@ -73,5 +74,5 @@ function SourceMenu({ source, notes }: { source: Omit<Listed, "notes">; notes: n
       <label>What it is<select name="kind" defaultValue={source.kind}>{KINDS.map((kind) => <option key={kind} value={kind}>{KIND[kind].one}</option>)}</select></label>
       {problem && <Trouble>{problem}</Trouble>}<button type="submit" className="pill" disabled={busy}>{busy ? "Saving…" : "Save"}</button></Form></Modal>}
     {showing === "delete" && <Modal open onOpenChange={close} title={`Delete “${source.title}”?`}><p className="say">{notes ? `Its ${count(notes, "note")} ${notes === 1 ? "goes" : "go"} too. This can’t be undone.` : "It has no notes."}</p>
-      {problem && <Trouble>{problem}</Trouble>}<div className="two"><button type="button" className="pill soft" onClick={close}>Keep it</button><button type="button" className="pill danger" disabled={busy} onClick={() => void run(async () => { await client.call("delete_source", { id: source.id, notes }); navigate("/library", { replace: true }); refreshAll(); say("Deleted"); })}>{busy ? "Deleting…" : "Delete"}</button></div></Modal>}</>;
+      {problem && <Trouble>{problem}</Trouble>}<div className="two"><button type="button" className="pill soft" onClick={close}>Keep it</button><button type="button" className="pill danger" disabled={busy} onClick={() => void run(async () => { await client.call("delete_source", { id: source.id, notes }); forgetSource(source.id); navigate("/library", { replace: true }); refreshAll(); say("Deleted"); })}>{busy ? "Deleting…" : "Delete"}</button></div></Modal>}</>;
 }
