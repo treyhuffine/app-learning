@@ -24,6 +24,8 @@ function Page({ doc }: { doc: PageDoc }) {
   useSyncExternalStore(doc.subscribe, doc.snapshot, doc.snapshot);
   const words = useRef(new Map<string, HTMLElement>()), scroll = useRef<HTMLDivElement>(null);
   const at = useRef<{ id: string; field: Field } | null>(null);
+  /** The note they've typed in since they opened the page or last talked. */
+  const typed = useRef<string | null>(null);
   const [typing, setTyping] = useState(false);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -161,16 +163,19 @@ function Page({ doc }: { doc: PageDoc }) {
     const line = after && !isQuote(after) && !after.mine.trim() ? after : doc.insert(under);
     requestAnimationFrame(() => go(line.id, "mine", 0));
   });
+  /** Each time they talk is a new note, unless they're partway through typing a sentence, or on an empty line. */
   const heard = (text: string) => {
     const index = at.current ? doc.at(at.current.id) : -1, on = doc.blocks[index < 0 ? doc.blocks.length - 1 : index];
-    if (isQuote(on)) { const made = doc.insert(doc.at(on.id) + 1, { mine: text }); requestAnimationFrame(() => go(made.id, "mine", "end")); return; }
+    const partway = typed.current === on.id && !/[.!?…]["”’)\]]*\s*$/.test(on.mine);
+    typed.current = null;
+    if (isQuote(on) || (on.mine.trim() && !partway)) { const made = doc.insert(doc.at(on.id) + 1, { mine: text }); requestAnimationFrame(() => go(made.id, "mine", "end")); return; }
     doc.put(on.id, { mine: joined(on.mine, text) });
     requestAnimationFrame(() => go(on.id, "mine", "end"));
   };
   const field = (block: Block, name: Field) => ({
     ref: (element: HTMLElement | null) => { if (element) words.current.set(block.id + name, element); else words.current.delete(block.id + name); },
     value: block[name], rev: block.rev, "data-block": block.id, "data-field": name,
-    onText: (text: string) => { doc.write(block.id, name, text); const element = words.current.get(block.id + name); if (element) seen(element); },
+    onText: (text: string) => { typed.current = block.id; doc.write(block.id, name, text); const element = words.current.get(block.id + name); if (element) seen(element); },
     onFocus: () => { at.current = { id: block.id, field: name }; setTyping(true); }, onBlur: () => setTyping(false),
     onPaste: (event: React.ClipboardEvent) => paste(block.id, name, event),
   });
