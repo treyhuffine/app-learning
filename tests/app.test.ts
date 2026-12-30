@@ -48,6 +48,9 @@ test("a note saved twice is one note, and an assistant can find it", () => open(
   const found = await mcp("tools/call", { name: "list_notes", arguments: { query: "don't twice practice" } }) as unknown as { structuredContent: { result: { notes: Note[] } } };
   assert.deepEqual(found.structuredContent.result.notes.map((note) => note.id), [id], "words from the note, the quote and the title together, with either kind of apostrophe");
   assert.equal((await run<{ notes: Note[] }>("list_notes", { sourceless: true })).notes.length, 1);
+  const finds = async (query: string) => (await run<{ notes: Note[] }>("list_notes", { query })).notes.length;
+  for (const query of ["looked", "looks twice", "practices,", "\"twice\""]) assert.equal(await finds(query), 1, query);
+  assert.equal(await finds("lookout"), 0);
 }));
 
 test("an assistant sees the notes and can add one, and never the screens' own tools", () => open(async ({ mcp }) => {

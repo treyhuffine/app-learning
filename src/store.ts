@@ -3,6 +3,7 @@ import { TRPCError } from "@trpc/server";
 import type { Context } from "@app-builder/core";
 import { files } from "@app-builder/core/schema";
 import { fetchCover } from "./lookup";
+import { roots } from "./roots";
 import { notes, pagePhotos, sittings, sources, type Kind } from "./schema";
 
 /** Everything the app reads and writes, always as the person asking. */
@@ -119,10 +120,10 @@ export async function deleteSource(ctx: Context, id: string, expectedNotes: numb
 
 // Notes
 
-/** Every word anywhere in the note, its source's title or its author. Curly and straight quotes are the same. */
+/** Every word's root anywhere in the note, its source's title or its author. Curly and straight quotes are the same. */
 const plain = (value: SQL | typeof notes.mine) => sql`replace(replace(replace(lower(${value}), '’', ''''), '“', '"'), '”', '"')`;
 export function matching(query: string): SQL | undefined {
-  const words = query.toLowerCase().replace(/’/g, "'").replace(/[“”]/g, '"').split(/\s+/).filter(Boolean).slice(0, 8);
+  const words = roots(query);
   const all = plain(sql`${notes.mine} || ' ' || ${notes.theirs} || ' ' || coalesce(${sources.title}, '') || ' ' || coalesce(${sources.author}, '')`);
   return words.length ? and(...words.map((word) => sql`instr(${all}, ${word}) > 0`)) : undefined;
 }
@@ -142,10 +143,10 @@ export async function findNotes(ctx: Context, search: NoteSearch): Promise<{ not
   return { notes: rows.slice(0, search.limit).map((row) => ({ ...note(row.note), source: row.source ? brief(row.source) : null })), more: rows.length > search.limit };
 }
 export async function findSources(ctx: Context, search: { query?: string; kind?: Kind; limit: number }) {
-  const words = search.query?.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 8) ?? [];
+  const words = roots(search.query ?? "");
   const rows = await ctx.platform.db.select({ source: sources, notes: count(notes.id) }).from(sources).leftJoin(notes, eq(notes.sourceId, sources.id)).where(and(
     eq(sources.userId, ctx.viewer.id), search.kind ? eq(sources.kind, search.kind) : undefined,
-    ...words.map((word) => sql`instr(lower(${sources.title} || ' ' || ${sources.author}), ${word}) > 0`),
+    ...words.map((word) => sql`instr(${plain(sql`${sources.title} || ' ' || ${sources.author}`)}, ${word}) > 0`),
   )).groupBy(sources.id).orderBy(desc(sources.usedAt)).limit(search.limit);
   return rows.map((row) => ({ ...brief(row.source), url: row.source.url, finishedAt: row.source.finishedAt, usedAt: row.source.usedAt, updatedAt: row.source.updatedAt, notes: row.notes }));
 }

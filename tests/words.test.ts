@@ -4,6 +4,7 @@ import { readOldNote } from "../scripts/old-notes";
 import { looksLikeLink, publicLink } from "../src/lookup";
 import { PageDoc } from "../src/page-doc";
 import { parseReading } from "../src/page-photo";
+import { roots } from "../src/roots";
 
 test("what the model read is taken however it's wrapped", () => {
   assert.deepEqual(parseReading('{"words": "A field, she said.", "page": "119"}'), { words: "A field, she said.", page: "119" });
@@ -69,4 +70,14 @@ test("news from the server leaves the line they're about to write", () => {
   doc.take({ sitting: { id: "page", sourceId: null, startedAt: "", activeAt: "", open: true, minutes: null }, source: null, notes: [{ id: "a", mine: "One", theirs: "", page: null, photoId: null, notedAt: "", updatedAt: "", sourceId: null, sittingId: "page", position: 500 }] });
   assert.equal(doc.version, version, "the same news redraws nothing");
   doc.stop();
+});
+
+test("a search looks for a word's root, which is always the start of the word", () => {
+  assert.deepEqual(roots("incentives incentive"), ["incentiv", "incentiv"]);
+  assert.deepEqual(roots("Learned learning"), ["learn", "learn"]);
+  assert.deepEqual(roots("companies company"), ["compan", "compan"]);
+  assert.deepEqual(roots("less is king"), ["less", "is", "king"], "short words, and ones that only look like a plural, stay whole");
+  assert.deepEqual(roots("“Don’t,” she said."), ["don't", "she", "said"]);
+  assert.deepEqual(roots("C++ 10% #1"), ["c++", "10%", "#1"]);
+  assert.deepEqual([roots("?"), roots("  ")], [["?"], []]);
 });
